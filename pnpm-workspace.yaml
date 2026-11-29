@@ -1,0 +1,24 @@
+packages:
+  - "core"
+  - "renderer"
+  - "tools"
+
+# The renderer only imports the '/webgpu' entries of the takram packages, which need neither React nor
+# postprocessing, so those peers are marked optional to keep them out of the install.
+packageExtensions:
+  "@takram/three-atmosphere@0.19.1":
+    peerDependenciesMeta:
+      postprocessing:
+        optional: true
+  "@takram/three-geospatial@0.9.1":
+    peerDependenciesMeta:
+      "@react-three/fiber":
+        optional: true
+      react:
+        optional: true
+
+patchedDependencies:
+  "@takram/three-atmosphere@0.19.1": patches/@takram__three-atmosphere@0.19.1.patch
+  "@takram/three-geospatial@0.9.1": patches/@takram__three-geospatial@0.9.1.patch
+
+shellEmulator: true

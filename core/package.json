@@ -1,0 +1,15 @@
+{
+  "name": "@potato-engine/core",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "dependencies": {
+    "@dimforge/rapier3d-simd-compat": "^0.21.0"
+  }
+}

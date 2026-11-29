@@ -1,0 +1,14 @@
+{
+  "files": [],
+  "references": [
+    {
+      "path": "./core"
+    },
+    {
+      "path": "./renderer"
+    },
+    {
+      "path": "./tools"
+    }
+  ]
+}

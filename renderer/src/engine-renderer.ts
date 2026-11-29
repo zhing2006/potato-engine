@@ -1,0 +1,435 @@
+import { type DebrisParticle, type SimulationWorld, VOXEL_SIZE_METERS } from '@potato-engine/core';
+import {
+  BoxGeometry,
+  Color,
+  type DataArrayTexture,
+  InstancedBufferAttribute,
+  InstancedMesh,
+  Matrix4,
+  PerspectiveCamera,
+  Scene,
+  Timer,
+  Vector3,
+  type WebGPURenderer,
+} from 'three/webgpu';
+import { AnimationTimelineDispatcher } from './animation/timeline-events.ts';
+import { GltfAssetManager } from './assets/gltf-manager.ts';
+import { SpatialAudioEngine } from './audio/spatial-audio.ts';
+import { ForegroundRenderLayer } from './foreground/foreground-layer.ts';
+import { GpuVoxelBufferSync } from './gi/gpu-voxel-buffer.ts';
+import { type LumenGiOptions, LumenGiPipeline } from './gi/lumen-pipeline.ts';
+import { GpuPassTimer, type GpuPassTimings } from './gpu-pass-timer.ts';
+import { ChunkMeshManager } from './meshing/chunk-mesh-manager.ts';
+import { AtmosphereSky, type AtmosphereSkyOptions } from './sky/atmosphere-sky.ts';
+import { createProceduralVoxelTextureArray } from './textures/voxel-texture-array.ts';
+import { createStrictWebGPURenderer } from './webgpu-guard.ts';
+
+export interface EngineTelemetry {
+  fps: number;
+  frameTimeMs: number;
+  activeStaticChunks: number;
+  staticQuads: number;
+  dynamicBodies: number;
+  debrisParticles: number;
+  allocatedBricks: number;
+  cpuVoxelMemoryMiB: number;
+  gpuBufferMemoryMiB: number;
+  chunkSize: 16 | 32;
+  vertexAO: boolean;
+  /** Smoothed GPU milliseconds per group of passes; null unless `trackGpuTimings` is on and supported. */
+  gpuTimings: GpuPassTimings | null;
+}
+
+export type EnginePrecompileStage = 'meshing' | 'shaders' | 'warmup';
+
+export interface EnginePrecompileProgress {
+  stage: EnginePrecompileStage;
+  completed: number;
+  total: number;
+  fraction: number;
+}
+
+export interface EngineRendererOptions {
+  canvas: HTMLCanvasElement;
+  simulation: SimulationWorld;
+  giOptions?: LumenGiOptions;
+  skyOptions?: AtmosphereSkyOptions;
+  enableVertexAO?: boolean;
+  workerCount?: number;
+  /** Optional caller-authored texture array; defaults to built-in procedural textures. */
+  textureArray?: DataArrayTexture;
+  /** Optional explicit backbuffer width in physical pixels (decoupled from CSS size). */
+  renderWidth?: number;
+  /** Optional explicit backbuffer height in physical pixels (decoupled from CSS size). */
+  renderHeight?: number;
+  /** Collects per-pass GPU timings (WebGPU `timestamp-query`) into `EngineTelemetry.gpuTimings`. */
+  trackGpuTimings?: boolean;
+}
+
+const MAX_RENDERED_DEBRIS = 512;
+
+export class EngineRenderer {
+  readonly renderer: WebGPURenderer;
+  readonly scene = new Scene();
+  /** See-through (glass) voxel surfaces, drawn in a pass of their own after the opaque `scene`. */
+  private readonly glassScene = new Scene();
+  readonly camera: PerspectiveCamera;
+  readonly timer = new Timer();
+
+  readonly foreground: ForegroundRenderLayer;
+  readonly timelineEvents = new AnimationTimelineDispatcher();
+  readonly gltfAssets = new GltfAssetManager();
+  readonly audio = new SpatialAudioEngine();
+
+  readonly textureArray: DataArrayTexture;
+  /** Sun, Moon and atmosphere; outlives `replaceSimulation` so the time of day carries over. */
+  readonly sky: AtmosphereSky;
+  private simulation: SimulationWorld;
+  private gpuBuffers: GpuVoxelBufferSync;
+  private giPipeline: LumenGiPipeline;
+  private chunkManager: ChunkMeshManager;
+
+  private debrisMesh!: InstancedMesh;
+  private debrisColorAttr!: InstancedBufferAttribute;
+
+  private fpsSmoothed = 60;
+  private frameMsSmoothed = 16.67;
+  private readonly gpuTimer: GpuPassTimer;
+
+  private constructor(
+    renderer: WebGPURenderer,
+    sky: AtmosphereSky,
+    options: EngineRendererOptions,
+  ) {
+    this.renderer = renderer;
+    this.gpuTimer = new GpuPassTimer(renderer);
+    this.sky = sky;
+    this.simulation = options.simulation;
+
+    const width = Math.max(1, options.canvas.clientWidth || window.innerWidth || 1280);
+    const height = Math.max(1, options.canvas.clientHeight || window.innerHeight || 720);
+    const hasExplicitRenderSize =
+      options.renderWidth !== undefined && options.renderHeight !== undefined;
+
+    if (hasExplicitRenderSize) {
+      const rw = Math.max(1, Math.floor(options.renderWidth!));
+      const rh = Math.max(1, Math.floor(options.renderHeight!));
+      this.renderer.setPixelRatio(1);
+      this.renderer.setSize(rw, rh, false);
+    } else {
+      this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+      this.renderer.setSize(width, height, false);
+    }
+
+    const drawBufW = Math.max(1, options.canvas.width);
+    const drawBufH = Math.max(1, options.canvas.height);
+
+    this.camera = new PerspectiveCamera(70, width / height, 0.05, 450);
+    this.foreground = new ForegroundRenderLayer(62, width / height, 0.02, 20);
+
+    this.textureArray = options.textureArray ?? createProceduralVoxelTextureArray();
+    this.gpuBuffers = new GpuVoxelBufferSync(
+      this.simulation.staticVolume,
+      this.simulation.materials,
+    );
+
+    this.giPipeline = new LumenGiPipeline(
+      this.simulation,
+      this.gpuBuffers,
+      this.textureArray,
+      drawBufW,
+      drawBufH,
+      this.sky,
+      options.giOptions,
+    );
+
+    this.chunkManager = new ChunkMeshManager({
+      material: this.giPipeline.voxelMaterial,
+      transmissiveMaterial: this.giPipeline.glassMaterial,
+      registry: this.simulation.materials,
+      enableVertexAO: options.enableVertexAO ?? true,
+      workerCount: options.workerCount,
+    });
+    this.scene.add(this.chunkManager.rootGroup);
+    this.glassScene.add(this.chunkManager.transmissiveRoot);
+
+    this.initDebrisInstancedMesh();
+    this.simulation.staticVolume.markAllNonEmptyChunksDirty();
+  }
+
+  static async create(options: EngineRendererOptions): Promise<EngineRenderer> {
+    const webgpuRenderer = await createStrictWebGPURenderer({
+      canvas: options.canvas,
+      antialias: false,
+      alpha: false,
+      trackTimestamp: options.trackGpuTimings === true,
+    });
+    // The scattering tables must exist before the first frame samples the sky
+    const sky = new AtmosphereSky(options.skyOptions);
+    await sky.warmup(webgpuRenderer);
+    return new EngineRenderer(webgpuRenderer, sky, options);
+  }
+
+  get gi(): LumenGiPipeline {
+    return this.giPipeline;
+  }
+
+  get chunks(): ChunkMeshManager {
+    return this.chunkManager;
+  }
+
+  /** Replaces the active `SimulationWorld` (e.g. when switching sandbox scenes or testing 16^3 vs 32^3 chunk sizes). */
+  replaceSimulation(nextSim: SimulationWorld, giOptions?: LumenGiOptions): void {
+    this.chunkManager.dispose();
+    this.scene.remove(this.chunkManager.rootGroup);
+    this.glassScene.remove(this.chunkManager.transmissiveRoot);
+    this.giPipeline.dispose();
+    this.gpuBuffers.dispose();
+
+    this.simulation = nextSim;
+    this.gpuBuffers = new GpuVoxelBufferSync(nextSim.staticVolume, nextSim.materials);
+
+    const canvas = this.renderer.domElement;
+    const drawW = Math.max(1, canvas.width);
+    const drawH = Math.max(1, canvas.height);
+
+    this.giPipeline = new LumenGiPipeline(
+      nextSim,
+      this.gpuBuffers,
+      this.textureArray,
+      drawW,
+      drawH,
+      this.sky,
+      giOptions,
+    );
+
+    this.chunkManager = new ChunkMeshManager({
+      material: this.giPipeline.voxelMaterial,
+      transmissiveMaterial: this.giPipeline.glassMaterial,
+      registry: nextSim.materials,
+      enableVertexAO: this.chunkManager.vertexAOEnabled,
+    });
+    this.debrisMesh.material = this.giPipeline.voxelMaterial;
+    this.scene.add(this.chunkManager.rootGroup);
+    this.glassScene.add(this.chunkManager.transmissiveRoot);
+    nextSim.staticVolume.markAllNonEmptyChunksDirty();
+  }
+
+  resize(
+    cssWidth: number,
+    cssHeight: number,
+    renderPixelWidth?: number,
+    renderPixelHeight?: number,
+  ): void {
+    const w = Math.max(1, cssWidth);
+    const h = Math.max(1, cssHeight);
+    if (renderPixelWidth !== undefined && renderPixelHeight !== undefined) {
+      const rw = Math.max(1, Math.floor(renderPixelWidth));
+      const rh = Math.max(1, Math.floor(renderPixelHeight));
+      this.renderer.setPixelRatio(1);
+      this.renderer.setSize(rw, rh, false);
+      this.camera.aspect = w / h;
+      this.camera.updateProjectionMatrix();
+      this.foreground.resize(w, h);
+      this.giPipeline.resize(rw, rh);
+      return;
+    }
+
+    const pr = Math.min(window.devicePixelRatio || 1, 2);
+    this.renderer.setPixelRatio(pr);
+    this.renderer.setSize(w, h, false);
+    this.camera.aspect = w / h;
+    this.camera.updateProjectionMatrix();
+    this.foreground.resize(w, h);
+    this.giPipeline.resize(Math.floor(w * pr), Math.floor(h * pr));
+  }
+
+  /**
+   * Asynchronously meshes all dirty static chunks in Workers, precompiles every WebGPU compute and render
+   * shader pipeline without blocking the main thread, and renders two warmup ticks to prime multi-bounce GI.
+   */
+  async precompileAsync(onProgress?: (progress: EnginePrecompileProgress) => void): Promise<void> {
+    await this.chunkManager.syncStaticVolumeAsync(
+      this.simulation.staticVolume,
+      (completed, total) => {
+        onProgress?.({
+          stage: 'meshing',
+          completed,
+          total,
+          fraction: total > 0 ? completed / total : 1,
+        });
+      },
+    );
+
+    const hasForeground = this.foreground.enabled && this.foreground.scene.children.length > 0;
+    const extraRenderStages = hasForeground ? 1 : 0;
+    let totalShaders = 1;
+
+    await this.giPipeline.precompileAsync(this.renderer, this.scene, this.camera, this.simulation, {
+      foregroundProbeWriteNode: this.foreground.probeWriteNode,
+      glassScene: this.chunkManager.hasTransmissiveMeshes ? this.glassScene : null,
+      onProgress: (completed, total) => {
+        totalShaders = total + extraRenderStages;
+        onProgress?.({
+          stage: 'shaders',
+          completed,
+          total: totalShaders,
+          fraction: totalShaders > 0 ? completed / totalShaders : 1,
+        });
+      },
+    });
+
+    if (hasForeground) {
+      await this.renderer.compileAsync(this.foreground.scene, this.foreground.camera);
+      onProgress?.({
+        stage: 'shaders',
+        completed: totalShaders,
+        total: totalShaders,
+        fraction: 1,
+      });
+    }
+
+    const warmupFrames = 2;
+    onProgress?.({ stage: 'warmup', completed: 0, total: warmupFrames, fraction: 0 });
+    for (let i = 0; i < warmupFrames; i++) {
+      await new Promise<void>((resolve) => {
+        if (typeof requestAnimationFrame === 'function') {
+          requestAnimationFrame(() => resolve());
+        } else {
+          setTimeout(resolve, 0);
+        }
+      });
+      this.renderTick(typeof performance !== 'undefined' ? performance.now() : undefined, false);
+      onProgress?.({
+        stage: 'warmup',
+        completed: i + 1,
+        total: warmupFrames,
+        fraction: (i + 1) / warmupFrames,
+      });
+    }
+
+    this.fpsSmoothed = 60;
+    this.frameMsSmoothed = 16.67;
+  }
+
+  /** Steps timer, meshes dirty chunks, interpolates dynamic bodies, renders Lumen GI + Foreground Layer. */
+  renderTick(timestampMs?: number, stepSimulation = true): number {
+    this.timer.update(timestampMs);
+    const dt = this.timer.getDelta();
+
+    if (dt > 1e-5) {
+      const instFps = 1 / dt;
+      this.fpsSmoothed = this.fpsSmoothed * 0.92 + instFps * 0.08;
+      this.frameMsSmoothed = this.frameMsSmoothed * 0.92 + dt * 1000 * 0.08;
+    }
+
+    if (stepSimulation) {
+      this.simulation.update(dt);
+    }
+
+    this.chunkManager.syncStaticVolume(this.simulation.staticVolume);
+    this.chunkManager.syncDynamicBodies(this.simulation.getDynamicBodies(), this.simulation.alpha);
+    this.syncDebrisInstances(this.simulation.debrisParticles);
+
+    // Sync audio listener & foreground world probe anchor to main camera
+    this.camera.updateMatrixWorld();
+    _camPos.setFromMatrixPosition(this.camera.matrixWorld);
+    _camDir.set(0, 0, -1).transformDirection(this.camera.matrixWorld);
+    this.audio.updateListener(_camPos.x, _camPos.y, _camPos.z, _camDir.x, _camDir.y, _camDir.z);
+    this.foreground.worldSamplePosition.copy(_camPos);
+
+    this.timelineEvents.update();
+
+    this.gpuTimer.beginFrame();
+    this.giPipeline.renderFrame(
+      this.renderer,
+      this.scene,
+      this.camera,
+      this.simulation,
+      this.chunkManager.hasTransmissiveMeshes ? this.glassScene : null,
+      this.gpuTimer,
+    );
+    this.gpuTimer.mark('foreground');
+    this.foreground.render(this.renderer, this.giPipeline, this.camera);
+    this.gpuTimer.endFrame();
+
+    return dt;
+  }
+
+  getTelemetry(): EngineTelemetry {
+    const vol = this.simulation.staticVolume;
+    return {
+      fps: Math.round(this.fpsSmoothed),
+      frameTimeMs: Number(this.frameMsSmoothed.toFixed(2)),
+      activeStaticChunks: this.chunkManager.activeStaticChunkCount,
+      staticQuads: this.chunkManager.staticQuadCount,
+      dynamicBodies: this.simulation.getDynamicBodies().length,
+      debrisParticles: this.simulation.debrisParticles.length,
+      allocatedBricks: vol.allocatedBrickSlots,
+      cpuVoxelMemoryMiB: Number((vol.estimateMemoryBytes() / (1024 * 1024)).toFixed(2)),
+      gpuBufferMemoryMiB: Number(
+        (this.gpuBuffers.estimateGpuBufferBytes() / (1024 * 1024)).toFixed(2),
+      ),
+      chunkSize: vol.chunkSize,
+      vertexAO: this.chunkManager.vertexAOEnabled,
+      gpuTimings: this.gpuTimer.supported ? this.gpuTimer.timings : null,
+    };
+  }
+
+  dispose(): void {
+    this.timelineEvents.clear();
+    this.chunkManager.dispose();
+    this.giPipeline.dispose();
+    this.gpuBuffers.dispose();
+    this.sky.dispose();
+    this.textureArray.dispose();
+    this.debrisMesh.geometry.dispose();
+    this.audio.dispose();
+    this.renderer.dispose();
+  }
+
+  private initDebrisInstancedMesh(): void {
+    const geom = new BoxGeometry(
+      VOXEL_SIZE_METERS * 0.9,
+      VOXEL_SIZE_METERS * 0.9,
+      VOXEL_SIZE_METERS * 0.9,
+    );
+    const matData = new Float32Array(MAX_RENDERED_DEBRIS * 3);
+    this.debrisColorAttr = new InstancedBufferAttribute(matData, 3);
+    geom.setAttribute('aMaterialData', this.debrisColorAttr);
+
+    this.debrisMesh = new InstancedMesh(geom, this.giPipeline.voxelMaterial, MAX_RENDERED_DEBRIS);
+    this.debrisMesh.count = 0;
+    this.debrisMesh.frustumCulled = false;
+    this.scene.add(this.debrisMesh);
+  }
+
+  private syncDebrisInstances(particles: readonly DebrisParticle[]): void {
+    const count = Math.min(MAX_RENDERED_DEBRIS, particles.length);
+    this.debrisMesh.count = count;
+    if (count === 0) return;
+
+    const matDataArr = this.debrisColorAttr.array as Float32Array;
+    for (let i = 0; i < count; i++) {
+      const p = particles[i];
+      const scale = Math.max(0.2, 1 - (p.ageSec / p.lifetimeSec) ** 3);
+      _m4.makeTranslation(p.x, p.y, p.z);
+      _scaleVec.set(scale, scale, scale);
+      _m4.scale(_scaleVec);
+      this.debrisMesh.setMatrixAt(i, _m4);
+
+      const matDef = this.simulation.materials.get(p.materialId);
+      matDataArr[i * 3] = matDef?.textureLayer ?? 0;
+      matDataArr[i * 3 + 1] = 1.0;
+      matDataArr[i * 3 + 2] = p.materialId;
+    }
+    this.debrisMesh.instanceMatrix.needsUpdate = true;
+    this.debrisColorAttr.needsUpdate = true;
+  }
+}
+
+const _m4 = new Matrix4();
+const _scaleVec = new Vector3();
+const _camPos = new Vector3();
+const _camDir = new Vector3();
+void Color;

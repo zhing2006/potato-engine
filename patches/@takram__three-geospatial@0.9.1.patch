@@ -1,0 +1,34 @@
+diff --git a/build/webgpu.js b/build/webgpu.js
+index 30408f0256a1d08e53e2b7fbdbc54e6624fdfeae..19352bdbe4cd8c34a3cdf620b3ac24994d2c5e1e 100644
+--- a/build/webgpu.js
++++ b/build/webgpu.js
+@@ -1,7 +1,14 @@
+ import { Fn as U, positionView as jt, cameraFar as je, cameraNear as Ee, cameraPosition as Et, cameraProjectionMatrixInverse as kt, cameraWorldMatrix as It, cameraProjectionMatrix as Lt, cameraViewMatrix as Wt, reference as le, uniform as v, vec4 as z, positionGeometry as ct, texture as oe, uv as I, vec2 as f, add as B, luminance as $t, smoothstep as ut, OnBeforeObjectUpdate as qt, OnObjectUpdate as Gt, screenCoordinate as ke, time as Ht, vec3 as M, equirectUV as Yt, fwidth as Xt, abs as _, positionLocal as Zt, positionPrevious as _t, sub as ie, nodeImmutable as lt, instancedArray as Xe, storage as Kt, uvec2 as re, If as ae, globalId as Ae, Return as Qt, atomicAdd as Jt, instanceIndex as es, mat3 as dt, struct as Ie, min as ht, mul as ts, fract as ss, distance as os, mix as ne, rtt as ns, convertToTexture as Oe, overloadingFn as Le, sqrt as Se, dot as Te, bvec2 as pt, bvec3 as mt, uvec3 as pe, bvec4 as ft, uvec4 as me, bool as Me, color as is, mat4 as rs, mat2 as as, ivec4 as xt, ivec3 as cs, ivec2 as O, uint as us, int as K, float as G, viewZToLogarithmicDepth as vt, logarithmicDepthToViewZ as gt, perspectiveDepthToViewZ as yt, orthographicDepthToViewZ as ls, PI2 as ds, PI as hs, cos as Ze, sin as _e, viewZToPerspectiveDepth as ps, workgroupArray as ms, greaterThan as fs, invocationLocalIndex as we, workgroupBarrier as xs, textureStore as vs, workgroupId as Ke, and as wt, frameId as gs, screenUV as ys, step as ws, textureSize as Ns, max as Nt } from "three/tsl";
+ import { Vector3 as Tt, Plane as Ts, Mesh as bt, Scene as bs, Camera as Ss, RenderTarget as St, RGBAFormat as Mt, HalfFloatType as zt, LinearFilter as ce, Matrix4 as be, Vector2 as ve, AdditiveBlending as Ms, PlaneGeometry as zs, PerspectiveCamera as Cs, SRGBColorSpace as Rs, CanvasTexture as Ds, NoColorSpace as Bs, Vector4 as As, DepthTexture as Vs } from "three";
+ import { CSMShadowNode as Ps } from "three/examples/jsm/csm/CSMShadowNode.js";
+-import { NodeMaterial as ue, TextureNode as Fs, TempNode as Q, NodeUpdateType as H, RendererUtils as ge, QuadMesh as ze, StructTypeNode as Os, IndirectStorageBufferAttribute as Us, MeshBasicNodeMaterial as js, NodeBuilder as Es, Node as ks, Texture3DNode as Ct, StorageTexture as Is, Data3DTexture as Ls, RedFormat as Ws, NearestFilter as Qe, RepeatWrapping as Ve, StorageTextureNode as $s } from "three/webgpu";
++import { NodeMaterial as ue, TextureNode as Fs, Node as __TakramNodeBase, NodeUpdateType as H, RendererUtils as ge, QuadMesh as ze, StructTypeNode as Os, IndirectStorageBufferAttribute as Us, MeshBasicNodeMaterial as js, NodeBuilder as Es, Node as ks, Texture3DNode as Ct, StorageTexture as Is, Data3DTexture as Ls, RedFormat as Ws, NearestFilter as Qe, RepeatWrapping as Ve, StorageTextureNode as $s } from "three/webgpu";
++class Q extends __TakramNodeBase {
++  static get type() { return 'TempNode'; }
++  constructor(nodeType = null) { super(nodeType); this.isTempNode = true; }
++  isCacheable(builder) { return this.hasDependencies(builder); }
++  hasDependencies(builder) { return builder.getDataFromNode(this).usageCount > 1; }
++}
++
+ import { Q as qs, D as Gs, S as Hs } from "./shared2.js";
+ import { i as y } from "./shared.js";
+ import { hash as We, hashString as Ys } from "three/src/nodes/core/NodeUtils.js";
+@@ -329,10 +336,10 @@ const Tn = (...s) => new Dt(...s), bn = (s) => {
+ function Je(s) {
+   if (typeof s == "string")
+     return s;
+-  if ("layout" in s && s.layout instanceof Os) {
+-    if (s.layout.name == null)
++  if (s != null && s.isStructTypeNode) {
++    if (s.name == null)
+       throw new Error("Struct name is required.");
+-    return s.layout.name;
++    return s.name;
+   }
+   throw new Error(`Unsupported layout type: ${s}`);
+ }

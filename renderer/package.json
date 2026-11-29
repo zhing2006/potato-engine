@@ -1,0 +1,19 @@
+{
+  "name": "@potato-engine/renderer",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "dependencies": {
+    "@potato-engine/core": "workspace:*",
+    "@takram/three-atmosphere": "0.19.1",
+    "@takram/three-geospatial": "0.9.1",
+    "astronomy-engine": "2.1.19",
+    "three": "^0.187.0"
+  }
+}

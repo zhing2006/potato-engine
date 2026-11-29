@@ -1,0 +1,801 @@
+import { INV_VOXEL_SIZE } from '@potato-engine/core';
+import {
+  abs,
+  Break,
+  clamp,
+  cos,
+  dot,
+  Fn,
+  float,
+  floor,
+  fract,
+  globalId,
+  If,
+  instanceIndex,
+  int,
+  ivec2,
+  Loop,
+  max,
+  min,
+  mix,
+  normalize,
+  select,
+  sin,
+  sqrt,
+  textureLoad,
+  textureStore,
+  uint,
+  uvec2,
+  vec3,
+  vec4,
+} from 'three/tsl';
+import type { Node, StorageBufferNode } from 'three/webgpu';
+import { createGpuRayHelpers } from './lumen-ray-trace.ts';
+import {
+  ATROUS_KERNEL_1D,
+  type GiTextureSet,
+  LUMEN_PROBE_SAMPLE_CONFIG,
+  type LumenPassContext,
+  pow24,
+} from './lumen-types.ts';
+
+/**
+ * Lightweight Lumen-only Compute Pass (runs BEFORE WorldCache when world/dynamic layout changes):
+ * Updates `cache.w` in-place across all probes using exact integer voxel stepping along all 6 cardinal axes.
+ * Encoding: 0 = solid, 1..64 = air with valid history (1 + passMask), 65..128 = fresh no-history air (65 + passMask).
+ * See-through voxels count as air here: a probe inside glass is lit, and glass between two probes lets them blend.
+ */
+export function createProbeMaskComputeFn(
+  ctx: LumenPassContext,
+  cacheNode: StorageBufferNode<'vec4'>,
+  totalProbes: number,
+) {
+  const { isDynamicPointOccupied, isOpaqueMat, sampleVoxel, traceDynamicVisibilitySegment } =
+    createGpuRayHelpers(ctx, cacheNode);
+
+  return Fn(() => {
+    const idx = instanceIndex;
+    If(idx.lessThan(uint(totalProbes)), () => {
+      const nxU = ctx.uCacheDims.x.toUint();
+      const nyU = ctx.uCacheDims.y.toUint();
+      const nzU = ctx.uCacheDims.z.toUint();
+      const nxI = nxU.toInt();
+      const nyI = nyU.toInt();
+      const nzI = nzU.toInt();
+
+      const px = idx.mod(nxU);
+      const rem = idx.div(nxU);
+      const py = rem.mod(nyU);
+      const pz = rem.div(nyU);
+
+      const probePos = ctx.uCacheOrigin.add(
+        vec3(px.toFloat().add(0.5), py.toFloat().add(0.5), pz.toFloat().add(0.5)).mul(
+          ctx.uCacheCellMeters,
+        ),
+      );
+      const epsPos = probePos.add(vec3(1e-4));
+      const p0F = floor(epsPos.mul(float(INV_VOXEL_SIZE)));
+      const p0x = p0F.x.toInt();
+      const p0y = p0F.y.toInt();
+      const p0z = p0F.z.toInt();
+
+      const isSolid = uint(0).toVar();
+      If(isOpaqueMat(sampleVoxel(p0x, p0y, p0z)), () => {
+        isSolid.assign(uint(1));
+      }).Else(() => {
+        If(isDynamicPointOccupied(epsPos).notEqual(uint(0)), () => {
+          isSolid.assign(uint(1));
+        });
+      });
+
+      If(isSolid.notEqual(uint(0)), () => {
+        cacheNode.element(idx).assign(vec4(0.0, 0.0, 0.0, 0.0));
+      }).Else(() => {
+        const passMask = uint(0).toVar();
+        const dynCount = ctx.uDynamicObbCount.toInt();
+
+        Loop(6, ({ i: dirIdx }) => {
+          const dIdx = int(dirIdx);
+          const dx = select(
+            dIdx.equal(int(0)),
+            int(1),
+            select(dIdx.equal(int(1)), int(-1), int(0)),
+          );
+          const dy = select(
+            dIdx.equal(int(2)),
+            int(1),
+            select(dIdx.equal(int(3)), int(-1), int(0)),
+          );
+          const dz = select(
+            dIdx.equal(int(4)),
+            int(1),
+            select(dIdx.equal(int(5)), int(-1), int(0)),
+          );
+
+          const npx = px.toInt().add(dx);
+          const npy = py.toInt().add(dy);
+          const npz = pz.toInt().add(dz);
+
+          If(
+            npx
+              .greaterThanEqual(int(0))
+              .and(npy.greaterThanEqual(int(0)))
+              .and(npz.greaterThanEqual(int(0)))
+              .and(npx.lessThan(nxI))
+              .and(npy.lessThan(nyI))
+              .and(npz.lessThan(nzI)),
+            () => {
+              const dirF = vec3(dx.toFloat(), dy.toFloat(), dz.toFloat());
+              const neighborEpsPos = probePos.add(dirF.mul(ctx.uCacheCellMeters)).add(vec3(1e-4));
+              const p1F = floor(neighborEpsPos.mul(float(INV_VOXEL_SIZE)));
+              const p1x = p1F.x.toInt();
+              const p1y = p1F.y.toInt();
+              const p1z = p1F.z.toInt();
+
+              const numSteps = select(
+                dx.notEqual(int(0)),
+                dx.mul(p1x.sub(p0x)),
+                select(dy.notEqual(int(0)), dy.mul(p1y.sub(p0y)), dz.mul(p1z.sub(p0z))),
+              );
+
+              const edgeClear = uint(1).toVar();
+              Loop(numSteps, ({ i: stepI }) => {
+                const st = int(stepI).add(int(1));
+                const mat = sampleVoxel(
+                  p0x.add(dx.mul(st)),
+                  p0y.add(dy.mul(st)),
+                  p0z.add(dz.mul(st)),
+                );
+                If(isOpaqueMat(mat), () => {
+                  edgeClear.assign(uint(0));
+                  Break();
+                });
+              });
+
+              If(edgeClear.equal(uint(1)).and(dynCount.greaterThan(int(0))), () => {
+                edgeClear.assign(traceDynamicVisibilitySegment(epsPos, dirF, ctx.uCacheCellMeters));
+              });
+
+              If(edgeClear.equal(uint(1)), () => {
+                passMask.bitOrAssign(uint(1).shiftLeft(dIdx.toUint()));
+              });
+            },
+          );
+        });
+
+        const cur = cacheNode.element(idx);
+        const noHistory = cur.w.lessThan(0.5).or(cur.w.greaterThanEqual(64.5));
+        If(noHistory, () => {
+          cacheNode.element(idx).assign(vec4(0.0, 0.0, 0.0, passMask.toFloat().add(65.0)));
+        }).Else(() => {
+          cacheNode.element(idx).assign(vec4(cur.xyz, passMask.toFloat().add(1.0)));
+        });
+      });
+    });
+  });
+}
+
+export function createForegroundProbeSampleComputeFn(
+  ctx: LumenPassContext,
+  cacheReadNode: StorageBufferNode<'vec4'>,
+  targetWriteNode: StorageBufferNode<'vec4'>,
+) {
+  const { sampleProbeCache } = createGpuRayHelpers(ctx, cacheReadNode);
+  return Fn(() => {
+    // One thread looks the anchor up in the live GPU cache
+    const irr = sampleProbeCache(ctx.uFgAnchor, vec3(0.0), LUMEN_PROBE_SAMPLE_CONFIG);
+    targetWriteNode.element(uint(0)).assign(vec4(irr, float(1.0)));
+  });
+}
+
+/**
+ * Compute Pass 1: World-Space Radiance Cache Multi-Bounce Updater.
+ */
+export function createWorldCacheComputeFn(
+  ctx: LumenPassContext,
+  cacheReadNode: StorageBufferNode<'vec4'>,
+  cacheWriteNode: StorageBufferNode<'vec4'>,
+  totalProbes: number,
+) {
+  const { sampleProbeCache, traceRay, traceVisibilityRay } = createGpuRayHelpers(
+    ctx,
+    cacheReadNode,
+  );
+
+  return Fn(() => {
+    const baseGroup = instanceIndex.mul(uint(4));
+    const activeSlice = ctx.uFrameIndex.toUint().bitAnd(uint(3));
+
+    Loop(4, ({ i }) => {
+      const idx = baseGroup.add(uint(i));
+      If(idx.lessThan(uint(totalProbes)), () => {
+        const prevVal = cacheReadNode.element(idx);
+
+        If(uint(i).notEqual(activeSlice), () => {
+          cacheWriteNode.element(idx).assign(prevVal);
+        }).Else(() => {
+          If(prevVal.w.lessThan(0.5), () => {
+            cacheWriteNode.element(idx).assign(vec4(0.0, 0.0, 0.0, 0.0));
+          }).Else(() => {
+            const nx = ctx.uCacheDims.x.toUint();
+            const ny = ctx.uCacheDims.y.toUint();
+            const px = idx.mod(nx);
+            const rem = idx.div(nx);
+            const py = rem.mod(ny);
+            const pz = rem.div(ny);
+
+            const probePos = ctx.uCacheOrigin.add(
+              vec3(px.toFloat().add(0.5), py.toFloat().add(0.5), pz.toFloat().add(0.5)).mul(
+                ctx.uCacheCellMeters,
+              ),
+            );
+
+            const accumRadiance = vec3(0.0).toVar();
+            const rayCount = 8;
+            const goldenAngle = float(2.39996323);
+            // Low-discrepancy R2 temporal rotation
+            const frameMod = fract(ctx.uFrameIndex.mul(0.2763932));
+            const probeJitter = fract(
+              px
+                .toFloat()
+                .mul(0.75487766)
+                .add(py.toFloat().mul(0.56984029))
+                .add(pz.toFloat().mul(0.4301597)),
+            );
+            const rotPhase = fract(frameMod.add(probeJitter)).mul(6.2831853);
+
+            Loop(rayCount, ({ i: rIdx }) => {
+              const fi = float(rIdx).add(0.5).div(float(rayCount));
+              const zCos = float(1.0).sub(fi.mul(2.0));
+              const rSin = sqrt(max(float(0.0), float(1.0).sub(zCos.mul(zCos))));
+              const theta = float(rIdx).mul(goldenAngle).add(rotPhase);
+              const dir = vec3(cos(theta).mul(rSin), zCos, sin(theta).mul(rSin));
+
+              const hit = traceRay(probePos, dir, float(40.0), 180);
+              If(hit.hitMat.equal(uint(0)), () => {
+                If(hit.escapedSky.equal(uint(1)), () => {
+                  accumRadiance.addAssign(ctx.sky.probeLookup(dir).mul(hit.transmittance));
+                });
+              }).Else(() => {
+                const mat0 = ctx.materialProp(hit.hitMat, 0);
+                const mat1 = ctx.materialProp(hit.hitMat, 1);
+                const albedo = select(
+                  hit.hitDynAlbedo.x.greaterThanEqual(0.0),
+                  hit.hitDynAlbedo,
+                  mat0.xyz,
+                );
+                const emissive = mat1.xyz;
+                const hitPos = probePos.add(dir.mul(hit.hitDist)).add(hit.hitNormal.mul(0.08));
+
+                const nDotS = max(float(0.0), dot(hit.hitNormal, ctx.uSunDir));
+                const directLit = vec3(0.0).toVar();
+                If(nDotS.greaterThan(0.01), () => {
+                  const sunVis = traceVisibilityRay(hitPos, ctx.uSunDir, float(72.0), 160);
+                  If(sunVis.clear.equal(uint(1)), () => {
+                    directLit.assign(ctx.uSunColor.mul(nDotS).mul(sunVis.transmittance));
+                  });
+                });
+
+                const prevBounce = sampleProbeCache(
+                  hitPos,
+                  hit.hitNormal,
+                  LUMEN_PROBE_SAMPLE_CONFIG,
+                );
+                const surfaceRad = emissive.add(albedo.mul(directLit.add(prevBounce.mul(0.82))));
+                accumRadiance.addAssign(surfaceRad.mul(hit.transmittance));
+              });
+            });
+
+            const newIrradiance = min(accumRadiance.div(float(rayCount)), vec3(8.0));
+            const hasHistory = prevVal.w.lessThan(64.5);
+            const blended = select(
+              hasHistory,
+              mix(prevVal.xyz, newIrradiance, ctx.uCacheBlendAlpha),
+              newIrradiance,
+            );
+            const outW = select(hasHistory, prevVal.w, prevVal.w.sub(64.0));
+            cacheWriteNode.element(idx).assign(vec4(blended, outW));
+          });
+        });
+      });
+    });
+  });
+}
+
+/**
+ * Compute Pass 2: IGN Low-Discrepancy Screen-Space Radiance Probes + Sub-Pixel Plane-Validated Temporal Accumulation.
+ *
+ * Besides the irradiance the diffuse term uses, each ray's light is also filed by where it came from, for the
+ * rough reflections of the composite: the share that came straight from the sky with the sky's visibility,
+ * and the mean direction of the light bounced by the scene and of the sky's visibility (see `GiTextureSet`).
+ */
+export function createScreenGiComputeFn(
+  ctx: LumenPassContext,
+  cacheReadNode: StorageBufferNode<'vec4'>,
+  history: GiTextureSet,
+  write: GiTextureSet,
+) {
+  const { sampleProbeCache, traceRay, traceVisibilityRay } = createGpuRayHelpers(
+    ctx,
+    cacheReadNode,
+  );
+
+  const gAlbedoTex = ctx.gbuffer.textures[0];
+  const gNormalTex = ctx.gbuffer.textures[1];
+  const gWorldRelTex = ctx.gbuffer.textures[2];
+  const gVelocityTex = ctx.gbuffer.textures[3];
+  const prevWorldPosTex = ctx.prevWorldPosTex;
+  const prevNormalTex = ctx.prevNormalTex;
+
+  return Fn(() => {
+    const giW = ctx.uGiSize.x.toUint();
+    const giH = ctx.uGiSize.y.toUint();
+    const px = globalId.x;
+    const py = globalId.y;
+
+    If(px.lessThan(giW).and(py.lessThan(giH)), () => {
+      const fullCoord = ivec2(px.mul(uint(2)).toInt(), py.mul(uint(2)).toInt());
+      const albSample = textureLoad(gAlbedoTex, fullCoord);
+      const relSample = textureLoad(gWorldRelTex, fullCoord);
+
+      If(albSample.w.lessThan(0.05), () => {
+        textureStore(write.total, uvec2(px, py), vec4(0.0)).toWriteOnly();
+        textureStore(write.sky, uvec2(px, py), vec4(0.0)).toWriteOnly();
+        textureStore(write.sceneDir, uvec2(px, py), vec4(0.0)).toWriteOnly();
+        textureStore(write.skyDir, uvec2(px, py), vec4(0.0)).toWriteOnly();
+      }).Else(() => {
+        const normSample = textureLoad(gNormalTex, fullCoord);
+        const worldNormal = normalize(normSample.xyz.mul(2.0).sub(1.0));
+        const worldPos = relSample.xyz.add(ctx.uCameraPos);
+        const rayOrigin = worldPos.add(worldNormal.mul(0.065));
+
+        // Orthonormal tangent basis around `worldNormal`
+        const upRef = select(
+          abs(worldNormal.y).lessThan(0.92),
+          vec3(0.0, 1.0, 0.0),
+          vec3(1.0, 0.0, 0.0),
+        );
+        const tangent = normalize(
+          vec3(
+            upRef.y.mul(worldNormal.z).sub(upRef.z.mul(worldNormal.y)),
+            upRef.z.mul(worldNormal.x).sub(upRef.x.mul(worldNormal.z)),
+            upRef.x.mul(worldNormal.y).sub(upRef.y.mul(worldNormal.x)),
+          ),
+        );
+        const bitangent = vec3(
+          worldNormal.y.mul(tangent.z).sub(worldNormal.z.mul(tangent.y)),
+          worldNormal.z.mul(tangent.x).sub(worldNormal.x.mul(tangent.z)),
+          worldNormal.x.mul(tangent.y).sub(worldNormal.y.mul(tangent.x)),
+        );
+
+        // Jorge Jimenez Interleaved Gradient Noise (IGN) + long-period R2 golden-ratio temporal offset
+        const frameCycle = ctx.uFrameIndex.mod(float(4096.0));
+        const ign = fract(
+          float(52.9829189).mul(
+            fract(
+              px
+                .toFloat()
+                .mul(0.06711056)
+                .add(py.toFloat().mul(0.00583715))
+                .add(frameCycle.mul(0.38196601)),
+            ),
+          ),
+        );
+        const ign2 = fract(
+          float(52.9829189).mul(
+            fract(
+              px
+                .toFloat()
+                .mul(0.00583715)
+                .add(py.toFloat().mul(0.06711056))
+                .add(frameCycle.mul(0.61803399)),
+            ),
+          ),
+        );
+
+        // Long 22m trace range so room interiors hit actual walls directly without mid-air cache truncation
+        const probeRange = float(22.0);
+        // Light the scene sent back; with the sky's below it adds up to the irradiance
+        const sceneSum = vec3(0.0).toVar();
+        // Light straight from the sky in rgb, the sky's visibility in a
+        const skySum = vec4(0.0).toVar();
+        // Ray directions weighted by the luminance the scene sent back along them
+        const sceneDirSum = vec3(0.0).toVar();
+        // Ray directions weighted by the sky's visibility along them
+        const skyDirSum = vec3(0.0).toVar();
+        const numRays = 4;
+
+        Loop(numRays, ({ i }) => {
+          const u1 = fract(float(i).add(ign2).div(float(numRays)));
+          const r = sqrt(u1);
+          const phi = float(i).mul(2.39996323).add(ign.mul(6.2831853));
+          const localX = r.mul(cos(phi));
+          const localZ = r.mul(sin(phi));
+          const localY = sqrt(max(float(0.02), float(1.0).sub(u1)));
+
+          const rayDir = normalize(
+            tangent.mul(localX).add(worldNormal.mul(localY)).add(bitangent.mul(localZ)),
+          );
+
+          const hit = traceRay(rayOrigin, rayDir, probeRange, 160);
+          const needProbeSample = uint(0).toVar();
+          const isHitSurface = uint(0).toVar();
+          const probeSamplePos = vec3(0.0).toVar();
+          const probeSampleNormal = vec3(0.0).toVar();
+          const hitAlbedo = vec3(0.0).toVar();
+          const hitBaseRad = vec3(0.0).toVar();
+          // What the ray brings back, and whether it is the sky seen directly. The sums are updated once per
+          // ray from these, after the branches: measured faster than updating them inside each branch.
+          const rayLight = vec3(0.0).toVar();
+          const fromSky = float(0.0).toVar();
+          // How much of the sky gets through along the ray: the luminance of the glass's transmittance
+          const skyVisibility = float(0.0).toVar();
+          const lumaWeights = vec3(0.2126, 0.7152, 0.0722);
+
+          If(hit.hitMat.equal(uint(0)), () => {
+            If(hit.outOfBounds.equal(uint(1)), () => {
+              rayLight.assign(ctx.sky.probeLookup(rayDir).mul(hit.transmittance));
+              fromSky.assign(1.0);
+              skyVisibility.assign(dot(hit.transmittance, lumaWeights));
+            }).ElseIf(hit.escapedSky.equal(uint(1)), () => {
+              // Out of range in open air. The rest of the way to the world's edge tells whether the sky lies
+              // ahead (light the rough reflections take from the prefiltered sky) or something else does,
+              // whose light the cache stands in for
+              const rayEnd = rayOrigin.add(rayDir.mul(probeRange));
+              const beyond = traceVisibilityRay(rayEnd, rayDir, float(1e4), 32);
+              If(beyond.clear.equal(uint(1)), () => {
+                // Glass may lie on either stretch of the ray
+                const transmittance = hit.transmittance.mul(beyond.transmittance);
+                rayLight.assign(ctx.sky.probeLookup(rayDir).mul(transmittance));
+                fromSky.assign(1.0);
+                skyVisibility.assign(dot(transmittance, lumaWeights));
+              }).Else(() => {
+                needProbeSample.assign(uint(1));
+                probeSamplePos.assign(rayEnd);
+                probeSampleNormal.assign(vec3(0.0));
+              });
+            });
+          }).Else(() => {
+            const mat0 = ctx.materialProp(hit.hitMat, 0);
+            const mat1 = ctx.materialProp(hit.hitMat, 1);
+            const albedo = select(
+              hit.hitDynAlbedo.x.greaterThanEqual(0.0),
+              hit.hitDynAlbedo,
+              mat0.xyz,
+            );
+            const emissive = mat1.xyz;
+            const hitPos = rayOrigin.add(rayDir.mul(hit.hitDist)).add(hit.hitNormal.mul(0.08));
+
+            const hNdotS = max(float(0.0), dot(hit.hitNormal, ctx.uSunDir));
+            const bounceSun = vec3(0.0).toVar();
+            If(hNdotS.greaterThan(0.01), () => {
+              const sunVis = traceVisibilityRay(hitPos, ctx.uSunDir, float(72.0), 160);
+              If(sunVis.clear.equal(uint(1)), () => {
+                bounceSun.assign(ctx.uSunColor.mul(hNdotS).mul(sunVis.transmittance));
+              });
+            });
+
+            needProbeSample.assign(uint(1));
+            isHitSurface.assign(uint(1));
+            probeSamplePos.assign(hitPos);
+            probeSampleNormal.assign(hit.hitNormal);
+            hitAlbedo.assign(albedo);
+            hitBaseRad.assign(emissive.add(albedo.mul(bounceSun)));
+          });
+
+          // Single unified sampleProbeCache call site for both surface bounces and in-world truncated rays
+          If(needProbeSample.equal(uint(1)), () => {
+            const cacheIrr = sampleProbeCache(
+              probeSamplePos,
+              probeSampleNormal,
+              LUMEN_PROBE_SAMPLE_CONFIG,
+            );
+            If(isHitSurface.equal(uint(1)), () => {
+              // Clamp per-ray indirect spike to prevent firefly speckles from tiny grazing sun patches
+              const rayContrib = min(hitBaseRad.add(hitAlbedo.mul(cacheIrr.mul(0.85))), vec3(4.5));
+              rayLight.assign(rayContrib.mul(hit.transmittance));
+            }).Else(() => {
+              rayLight.assign(cacheIrr.mul(hit.transmittance));
+            });
+          });
+
+          const sceneLight = rayLight.mul(float(1.0).sub(fromSky));
+          sceneSum.addAssign(sceneLight);
+          skySum.addAssign(vec4(rayLight.mul(fromSky), skyVisibility));
+          skyDirSum.addAssign(rayDir.mul(skyVisibility));
+          sceneDirSum.addAssign(rayDir.mul(dot(sceneLight, vec3(0.2126, 0.7152, 0.0722))));
+        });
+
+        const rawSky = skySum.div(float(numRays));
+        const rawGi = sceneSum.div(float(numRays)).add(rawSky.xyz);
+        const rawSceneDir = sceneDirSum.div(float(numRays));
+        const rawSkyDir = skyDirSum.div(float(numRays));
+        const rawLuma = dot(rawGi, vec3(0.2126, 0.7152, 0.0722));
+        const rawLumaSq = rawLuma.mul(rawLuma);
+
+        // Exact Sub-Pixel 2x2 Bilinear Motion-Vector Reprojection with Plane-Distance & Normal Disocclusion Check
+        const vel = textureLoad(gVelocityTex, fullCoord).xy;
+        const fullPixX = px.mul(uint(2)).toFloat().add(0.5);
+        const fullPixY = py.mul(uint(2)).toFloat().add(0.5);
+
+        const ndcCurX = fullPixX.div(ctx.uScreenSize.x).mul(2.0).sub(1.0);
+        const ndcCurY = float(1.0).sub(fullPixY.div(ctx.uScreenSize.y).mul(2.0));
+        const ndcPrevX = ndcCurX.sub(vel.x);
+        const ndcPrevY = ndcCurY.sub(vel.y);
+
+        const prevScreenX = ndcPrevX.mul(0.5).add(0.5).mul(ctx.uScreenSize.x);
+        const prevScreenY = float(0.5).sub(ndcPrevY.mul(0.5)).mul(ctx.uScreenSize.y);
+        const prevGiX = prevScreenX.sub(0.5).mul(0.5);
+        const prevGiY = prevScreenY.sub(0.5).mul(0.5);
+
+        const maxGiX = ctx.uGiSize.x.sub(1.0);
+        const maxGiY = ctx.uGiSize.y.sub(1.0);
+
+        const outGi = rawGi.toVar();
+        const outSky = rawSky.toVar();
+        const outSceneDir = rawSceneDir.toVar();
+        const outSkyDir = rawSkyDir.toVar();
+        const outHistLen = float(1.0).toVar();
+        const outMom2 = rawLumaSq.toVar();
+
+        If(
+          prevGiX
+            .greaterThanEqual(-0.4)
+            .and(prevGiX.lessThanEqual(maxGiX.add(0.4)))
+            .and(prevGiY.greaterThanEqual(-0.4))
+            .and(prevGiY.lessThanEqual(maxGiY.add(0.4)))
+            .and(ctx.uFrameIndex.greaterThan(1.0))
+            .and(ctx.uResetScreenHistory.equal(0)),
+          () => {
+            const bx0 = floor(clamp(prevGiX, float(0.0), maxGiX));
+            const by0 = floor(clamp(prevGiY, float(0.0), maxGiY));
+            const bx1 = min(maxGiX, bx0.add(1.0));
+            const by1 = min(maxGiY, by0.add(1.0));
+
+            const fx = clamp(prevGiX.sub(bx0), float(0.0), float(1.0));
+            const fy = clamp(prevGiY.sub(by0), float(0.0), float(1.0));
+
+            const sumHistGi = vec3(0.0).toVar();
+            const sumHistSky = vec4(0.0).toVar();
+            const sumHistSceneDir = vec3(0.0).toVar();
+            const sumHistSkyDir = vec3(0.0).toVar();
+            const sumHistLen = float(0.0).toVar();
+            const sumMom2 = float(0.0).toVar();
+            const sumW = float(0.0).toVar();
+
+            const evalTap = (txF: Node<'float'>, tyF: Node<'float'>, biW: Node<'float'>) => {
+              const tc = ivec2(txF.toInt(), tyF.toInt());
+              const pPos = textureLoad(prevWorldPosTex, tc);
+              const pNorm = textureLoad(prevNormalTex, tc);
+              If(pPos.w.greaterThan(0.5), () => {
+                const planeErr = abs(dot(worldNormal, pPos.xyz.sub(worldPos)));
+                const normDot = dot(worldNormal, pNorm.xyz);
+                If(planeErr.lessThan(0.18).and(normDot.greaterThan(0.85)), () => {
+                  const hSample = textureLoad(history.total, tc);
+                  If(hSample.w.greaterThan(0.5), () => {
+                    const sceneDirSample = textureLoad(history.sceneDir, tc);
+                    const w = max(biW, float(1e-4));
+                    sumHistGi.addAssign(hSample.xyz.mul(w));
+                    sumHistSky.addAssign(textureLoad(history.sky, tc).mul(w));
+                    sumHistSceneDir.addAssign(sceneDirSample.xyz.mul(w));
+                    sumHistSkyDir.addAssign(textureLoad(history.skyDir, tc).xyz.mul(w));
+                    sumHistLen.addAssign(hSample.w.mul(w));
+                    sumMom2.addAssign(sceneDirSample.w.mul(w));
+                    sumW.addAssign(w);
+                  });
+                });
+              });
+            };
+
+            const fx0 = float(1.0).sub(fx);
+            const fy0 = float(1.0).sub(fy);
+            evalTap(bx0, by0, fx0.mul(fy0));
+            evalTap(bx1, by0, fx.mul(fy0));
+            evalTap(bx0, by1, fx0.mul(fy));
+            evalTap(bx1, by1, fx.mul(fy));
+
+            If(sumW.greaterThan(0.01), () => {
+              const invW = float(1.0).div(sumW);
+              const nextLen = min(ctx.uMaxHistoryFrames, sumHistLen.mul(invW).add(1.0));
+              const alpha = float(1.0).div(nextLen);
+              outGi.assign(mix(sumHistGi.mul(invW), rawGi, alpha));
+              outSky.assign(mix(sumHistSky.mul(invW), rawSky, alpha));
+              outSceneDir.assign(mix(sumHistSceneDir.mul(invW), rawSceneDir, alpha));
+              outSkyDir.assign(mix(sumHistSkyDir.mul(invW), rawSkyDir, alpha));
+              outMom2.assign(mix(sumMom2.mul(invW), rawLumaSq, alpha));
+              outHistLen.assign(nextLen);
+            });
+          },
+        );
+
+        // The first luminance moment is the luminance of the accumulated irradiance: both are the same
+        // weighted mean of the same samples
+        const outMom1 = dot(outGi, vec3(0.2126, 0.7152, 0.0722));
+        const temporalVar = max(float(0.0), outMom2.sub(outMom1.mul(outMom1)));
+        const youngFactor = clamp(
+          float(6.0).sub(outHistLen).div(float(6.0)),
+          float(0.0),
+          float(1.0),
+        );
+        const outVar = max(temporalVar, youngFactor.mul(outMom1.mul(outMom1).add(0.02)));
+
+        textureStore(write.total, uvec2(px, py), vec4(outGi, outHistLen)).toWriteOnly();
+        textureStore(write.sky, uvec2(px, py), outSky).toWriteOnly();
+        textureStore(write.sceneDir, uvec2(px, py), vec4(outSceneDir, outMom2)).toWriteOnly();
+        textureStore(write.skyDir, uvec2(px, py), vec4(outSkyDir, outVar)).toWriteOnly();
+      });
+    });
+  });
+}
+
+/**
+ * Copies this frame's half-resolution world position and normal over last frame's, which the temporal passes
+ * of the next frame validate their history against. Runs after every pass that reads last frame's.
+ */
+export function createGuideHistoryComputeFn(ctx: LumenPassContext) {
+  const gAlbedoTex = ctx.gbuffer.textures[0];
+  const gNormalTex = ctx.gbuffer.textures[1];
+  const gWorldRelTex = ctx.gbuffer.textures[2];
+  const worldPosWriteTex = ctx.prevWorldPosTex;
+  const normalWriteTex = ctx.prevNormalTex;
+
+  return Fn(() => {
+    const px = globalId.x;
+    const py = globalId.y;
+
+    If(px.lessThan(ctx.uGiSize.x.toUint()).and(py.lessThan(ctx.uGiSize.y.toUint())), () => {
+      const fullCoord = ivec2(px.mul(uint(2)).toInt(), py.mul(uint(2)).toInt());
+      const worldPosOut = vec4(0.0).toVar();
+      const normalOut = vec4(0.0, 1.0, 0.0, 0.0).toVar();
+      If(textureLoad(gAlbedoTex, fullCoord).w.greaterThanEqual(0.05), () => {
+        const worldNormal = normalize(textureLoad(gNormalTex, fullCoord).xyz.mul(2.0).sub(1.0));
+        worldPosOut.assign(vec4(textureLoad(gWorldRelTex, fullCoord).xyz.add(ctx.uCameraPos), 1.0));
+        normalOut.assign(vec4(worldNormal, 1.0));
+      });
+      textureStore(worldPosWriteTex, uvec2(px, py), worldPosOut).toWriteOnly();
+      textureStore(normalWriteTex, uvec2(px, py), normalOut).toWriteOnly();
+    });
+  });
+}
+
+/**
+ * Compute Pass 3..7: Variance-Guided Edge-Stopping SVGF 3x3 Ā-Trous Wavelet Filter (`stepSize = 1, 2, 4, 8, 16`).
+ * Uses Plane-Distance (`abs(dot(nCenter, posTap - posCenter))`), Normal^24, and SVGF variance-normalized luminance weights.
+ * The weights come from the irradiance alone and filter all four textures of the set, so the sky's share
+ * stays an exact part of the irradiance. `fromHistory` is the first pass, which reads the temporal pass's
+ * layout (variance in `skyDir.a`); later passes carry the variance in `total.a`.
+ */
+export function createAtrousComputeFn(
+  ctx: LumenPassContext,
+  input: GiTextureSet,
+  output: GiTextureSet,
+  stepSize: number,
+  fromHistory = false,
+) {
+  const gAlbedoTex = ctx.gbuffer.textures[0];
+  const gNormalTex = ctx.gbuffer.textures[1];
+  const gWorldRelTex = ctx.gbuffer.textures[2];
+
+  return Fn(() => {
+    const giW = ctx.uGiSize.x.toUint();
+    const giH = ctx.uGiSize.y.toUint();
+    const px = globalId.x;
+    const py = globalId.y;
+
+    If(px.lessThan(giW).and(py.lessThan(giH)), () => {
+      const centerGiCoord = ivec2(px.toInt(), py.toInt());
+      const centerFullCoord = ivec2(px.mul(uint(2)).toInt(), py.mul(uint(2)).toInt());
+      const cAlb = textureLoad(gAlbedoTex, centerFullCoord);
+
+      If(cAlb.w.lessThan(0.05), () => {
+        textureStore(output.total, uvec2(px, py), vec4(0.0)).toWriteOnly();
+        textureStore(output.sky, uvec2(px, py), vec4(0.0)).toWriteOnly();
+        textureStore(output.sceneDir, uvec2(px, py), vec4(0.0)).toWriteOnly();
+        textureStore(output.skyDir, uvec2(px, py), vec4(0.0)).toWriteOnly();
+      }).Else(() => {
+        const cGiSample = textureLoad(input.total, centerGiCoord);
+        const cSkyDirSample = textureLoad(input.skyDir, centerGiCoord);
+        const cRelPos = textureLoad(gWorldRelTex, centerFullCoord).xyz;
+        const cNorm = normalize(textureLoad(gNormalTex, centerFullCoord).xyz.mul(2.0).sub(1.0));
+        const cVar = fromHistory ? cSkyDirSample.w : cGiSample.w;
+        const cLuma = dot(cGiSample.xyz, vec3(0.2126, 0.7152, 0.0722));
+
+        // Variance-normalized luminance denominator: opens smoothly across noisy dim flat walls while
+        // `wPlane` and `wNorm` strictly stop across 0.1m voxel steps, corners, and doorways.
+        const sigma = sqrt(max(float(0.0), cVar));
+        const lumaDenom = max(
+          sigma.mul(ctx.uAtrousSigmaScale).add(cLuma.mul(ctx.uAtrousRelFloor)),
+          float(0.015),
+        );
+
+        const maxGiXF = ctx.uGiSize.x.sub(1.0);
+        const maxGiYF = ctx.uGiSize.y.sub(1.0);
+        const pxF = px.toFloat();
+        const pyF = py.toFloat();
+
+        const sumIrr = vec3(0.0).toVar();
+        const sumSky = vec4(0.0).toVar();
+        const sumSceneDir = vec3(0.0).toVar();
+        const sumSkyDir = vec3(0.0).toVar();
+        const sumW = float(0.0).toVar();
+        const sumVarW2 = float(0.0).toVar();
+
+        for (let ky = -1; ky <= 1; ky++) {
+          for (let kx = -1; kx <= 1; kx++) {
+            const kw = ATROUS_KERNEL_1D[kx + 1] * ATROUS_KERNEL_1D[ky + 1];
+
+            if (kx === 0 && ky === 0) {
+              const w0 = float(kw);
+              sumIrr.addAssign(cGiSample.xyz.mul(w0));
+              sumSky.addAssign(textureLoad(input.sky, centerGiCoord).mul(w0));
+              sumSceneDir.addAssign(textureLoad(input.sceneDir, centerGiCoord).xyz.mul(w0));
+              sumSkyDir.addAssign(cSkyDirSample.xyz.mul(w0));
+              sumW.addAssign(w0);
+              sumVarW2.addAssign(cVar.mul(w0).mul(w0));
+              continue;
+            }
+
+            const rawTx = pxF.add(float(kx * stepSize));
+            const rawTy = pyF.add(float(ky * stepSize));
+            If(
+              rawTx
+                .greaterThanEqual(0.0)
+                .and(rawTx.lessThanEqual(maxGiXF))
+                .and(rawTy.greaterThanEqual(0.0))
+                .and(rawTy.lessThanEqual(maxGiYF)),
+              () => {
+                const txGi = rawTx.toInt();
+                const tyGi = rawTy.toInt();
+                const tapFull = ivec2(txGi.mul(int(2)), tyGi.mul(int(2)));
+                const tAlb = textureLoad(gAlbedoTex, tapFull);
+
+                If(tAlb.w.greaterThan(0.05), () => {
+                  const tapGiCoord = ivec2(txGi, tyGi);
+                  const tRelPos = textureLoad(gWorldRelTex, tapFull).xyz;
+                  const tNorm = normalize(textureLoad(gNormalTex, tapFull).xyz.mul(2.0).sub(1.0));
+                  const tGi = textureLoad(input.total, tapGiCoord);
+                  const tSkyDir = textureLoad(input.skyDir, tapGiCoord);
+                  const tVar = fromHistory ? tSkyDir.w : tGi.w;
+
+                  // True Plane-Distance metric: 0.0 everywhere across flat walls & floors at any grazing angle
+                  const planeDist = abs(dot(cNorm, tRelPos.sub(cRelPos)));
+                  const wPlane = float(1.0).div(
+                    float(1.0).add(planeDist.mul(planeDist).mul(220.0)),
+                  );
+                  const wNorm = pow24(max(float(0.0), dot(cNorm, tNorm)));
+
+                  const tLuma = dot(tGi.xyz, vec3(0.2126, 0.7152, 0.0722));
+                  const lumaRatio = abs(tLuma.sub(cLuma)).div(lumaDenom);
+                  const wLuma = float(1.0).div(float(1.0).add(lumaRatio.mul(lumaRatio)));
+
+                  const w = float(kw).mul(wPlane).mul(wNorm).mul(wLuma);
+                  sumIrr.addAssign(tGi.xyz.mul(w));
+                  sumSky.addAssign(textureLoad(input.sky, tapGiCoord).mul(w));
+                  sumSceneDir.addAssign(textureLoad(input.sceneDir, tapGiCoord).xyz.mul(w));
+                  sumSkyDir.addAssign(tSkyDir.xyz.mul(w));
+                  sumW.addAssign(w);
+                  sumVarW2.addAssign(tVar.mul(w).mul(w));
+                });
+              },
+            );
+          }
+        }
+
+        const invW = float(1.0).div(max(sumW, float(1e-5)));
+        const filteredVar = sumVarW2.mul(invW).mul(invW);
+        textureStore(
+          output.total,
+          uvec2(px, py),
+          vec4(sumIrr.mul(invW), filteredVar),
+        ).toWriteOnly();
+        textureStore(output.sky, uvec2(px, py), sumSky.mul(invW)).toWriteOnly();
+        textureStore(
+          output.sceneDir,
+          uvec2(px, py),
+          vec4(sumSceneDir.mul(invW), 0.0),
+        ).toWriteOnly();
+        textureStore(output.skyDir, uvec2(px, py), vec4(sumSkyDir.mul(invW), 0.0)).toWriteOnly();
+      });
+    });
+  });
+}

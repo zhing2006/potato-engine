@@ -1,6 +1,7 @@
 import { type SimulationWorld, VOXEL_SIZE_METERS } from '@potato-engine/core';
 import {
   attribute,
+  cameraPosition,
   computeKernel,
   dot,
   float,
@@ -24,6 +25,7 @@ import {
   FloatType,
   HalfFloatType,
   type InstancedMesh,
+  LinearMipmapLinearFilter,
   MeshBasicNodeMaterial,
   type MRTNode,
   NearestFilter,
@@ -35,6 +37,7 @@ import {
   StorageBufferAttribute,
   type StorageBufferNode,
   StorageTexture,
+  type Texture,
   Vector3,
   type WebGPURenderer,
 } from 'three/webgpu';
@@ -92,6 +95,24 @@ import {
 import type { WorldCacheGridSpec } from './world-cache-grid.ts';
 
 export type { LumenGiOptions, ReflectionDebugView, ScanPulseState } from './lumen-types.ts';
+
+/**
+ * Kind of surface a G-Buffer pixel holds, stored in the `velocity` target's w channel. The target clears to 0,
+ * which is the sky.
+ */
+export const GBUFFER_SURFACE_VOXEL = 1;
+export const GBUFFER_SURFACE_MESH = 2;
+
+export interface MeshGBufferMaterialOptions {
+  /** Color texture in sRGB. Its filters are set here: nearest when magnified, mipmapped when minified. */
+  map: Texture;
+  /** Defaults to 0.6. */
+  roughness?: number;
+  /** Defaults to 0.3. */
+  metallic?: number;
+  /** How strongly the surface glows in its own color; 0 (the default) is no glow. */
+  emissiveStrength?: number;
+}
 
 export class LumenGiPipeline {
   readonly voxelMaterial: MeshBasicNodeMaterial;
@@ -1164,6 +1185,40 @@ export class LumenGiPipeline {
     return st;
   }
 
+  /**
+   * Material for a textured triangle mesh placed in the main scene next to the voxels. It writes the same
+   * G-Buffer the voxel material does, so the mesh receives sunlight, shadows, sky light, bounce light and
+   * exposure exactly like a voxel surface. Every ray traces voxels only: the mesh casts no shadow, bounces no
+   * light and does not show up in reflections.
+   *
+   * The material does not depend on a pipeline instance, so it stays valid across `replaceSimulation`.
+   * The caller owns it and the texture and disposes both.
+   */
+  static createMeshGBufferMaterial(options: MeshGBufferMaterialOptions): MeshBasicNodeMaterial {
+    const map = options.map;
+    // Crisp texels up close, mipmaps further away where a 1cm texel grid would otherwise shimmer
+    map.magFilter = NearestFilter;
+    map.minFilter = LinearMipmapLinearFilter;
+    map.generateMipmaps = true;
+    map.needsUpdate = true;
+
+    const texel = texture(map, uv());
+    const roughness = float(options.roughness ?? 0.6);
+    const metallic = float(options.metallic ?? 0.3);
+    const emissiveLuma = float(options.emissiveStrength ?? 0);
+
+    const material = new MeshBasicNodeMaterial();
+    material.colorNode = vec4(texel.xyz, 1.0);
+    material.mrtNode = mrt({
+      // A mesh has no baked vertex AO
+      albedo: vec4(texel.xyz, 1.0),
+      normal: vec4(normalWorld.xyz.mul(0.5).add(0.5), roughness),
+      worldRelPos: vec4(positionWorld.xyz.sub(cameraPosition), emissiveLuma.add(1.0)),
+      velocity: vec4(velocity as unknown as Node<'vec2'>, metallic, float(GBUFFER_SURFACE_MESH)),
+    });
+    return material;
+  }
+
   private buildVoxelGBufferMaterial(voxelTextureArray: DataArrayTexture): {
     material: MeshBasicNodeMaterial;
     mrtNode: MRTNode;
@@ -1189,7 +1244,7 @@ export class LumenGiPipeline {
       normal: vec4(normalWorld.xyz.mul(0.5).add(0.5), roughness),
       worldRelPos: vec4(positionWorld.xyz.sub(this.uniforms.uCameraPos), emissiveLuma.add(1.0)),
       // The motion vector only needs xy; z carries the surface's metallic factor
-      velocity: vec4(velocity as unknown as Node<'vec2'>, metallic, float(1.0)),
+      velocity: vec4(velocity as unknown as Node<'vec2'>, metallic, float(GBUFFER_SURFACE_VOXEL)),
     });
 
     return { material, mrtNode };

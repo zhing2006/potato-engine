@@ -19,6 +19,12 @@ export interface VoxelMaterialDef {
   /** Linear HDR RGB emission [0..N] for emissive light blocks. */
   emissive: readonly [number, number, number];
   /**
+   * Keeps the emission to the eye: the material still glows on screen and in reflections, but lights nothing
+   * around it through the global illumination. Meant for the glowing face of a fixture whose light comes from a
+   * local light, which would otherwise be counted twice. Defaults to false.
+   */
+  glowOnly?: boolean;
+  /**
    * Makes the material see-through (glass): the share of light per colour channel, each in (0, 1], that passes
    * through one voxel (0.1m) of it. Light, shadows and global illumination pass through tinted accordingly, while
    * physics, bullets and structural connectivity still treat it as solid. Omit for opaque materials.
@@ -175,7 +181,8 @@ export class MaterialRegistry {
    * - vec4[i*4 + 0] = (albedo.r, albedo.g, albedo.b, roughness)
    * - vec4[i*4 + 1] = (emissive.r, emissive.g, emissive.b, metallic)
    * - vec4[i*4 + 2] = (absorption.r, absorption.g, absorption.b, isTransmissive), as in `getTransmissionLut`
-   * - vec4[i*4 + 3] = (textureLayer, uvScaleMeters, 0, 0)
+   * - vec4[i*4 + 3] = (textureLayer, uvScaleMeters, share of the emission that lights the scene through the
+   *   global illumination: 0 for `glowOnly`, else 1, 0)
    */
   packGpuLut(minSlots = 256): Float32Array {
     const slotCount = Math.max(minSlots, this.maxRegisteredId + 1);
@@ -199,6 +206,7 @@ export class MaterialRegistry {
       lut[base + 11] = transmission[tBase + 3];
       lut[base + 12] = mat.textureLayer;
       lut[base + 13] = mat.uvScaleMeters > 0 ? mat.uvScaleMeters : 1;
+      lut[base + 14] = mat.glowOnly ? 0 : 1;
     }
     return lut;
   }

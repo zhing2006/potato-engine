@@ -30,6 +30,7 @@ import {
   vec4,
 } from 'three/tsl';
 import type { Node, StorageBufferNode } from 'three/webgpu';
+import { LOCAL_LIGHT_GI_SHADOW_STEPS, localLightPickNoise } from './lumen-local-lights.ts';
 import { createGpuRayHelpers } from './lumen-ray-trace.ts';
 import {
   ATROUS_KERNEL_1D,
@@ -38,6 +39,26 @@ import {
   type LumenPassContext,
   pow24,
 } from './lumen-types.ts';
+
+/**
+ * Most light one screen GI ray brings back from a surface, per channel: a tiny grazing patch of sunlight that
+ * one ray in many meets would otherwise show as a firefly.
+ */
+const SCREEN_GI_RAY_RADIANCE_MAX = 4.5;
+
+/**
+ * Emission of a material that a GI ray met, as it lights the scene: none from a glow-only material (see
+ * `VoxelMaterialDef.glowOnly`), whose light comes from a local light instead.
+ */
+function createSceneEmission(ctx: LumenPassContext) {
+  return (mat: Node<'uint'>, mat1: Node<'vec4'>): Node<'vec3'> => {
+    const emission = mat1.xyz.toVar();
+    If(dot(emission, vec3(1.0)).greaterThan(0.0), () => {
+      emission.mulAssign(ctx.materialProp(mat, 3).z);
+    });
+    return emission;
+  };
+}
 
 /**
  * Lightweight Lumen-only Compute Pass (runs BEFORE WorldCache when world/dynamic layout changes):
@@ -197,10 +218,9 @@ export function createWorldCacheComputeFn(
   cacheWriteNode: StorageBufferNode<'vec4'>,
   totalProbes: number,
 ) {
-  const { sampleProbeCache, traceRay, traceVisibilityRay } = createGpuRayHelpers(
-    ctx,
-    cacheReadNode,
-  );
+  const { sampleOneLocalLight, sampleProbeCache, traceRay, traceVisibilityRay } =
+    createGpuRayHelpers(ctx, cacheReadNode);
+  const sceneEmission = createSceneEmission(ctx);
 
   return Fn(() => {
     const baseGroup = instanceIndex.mul(uint(4));
@@ -264,8 +284,9 @@ export function createWorldCacheComputeFn(
                   hit.hitDynAlbedo,
                   mat0.xyz,
                 );
-                const emissive = mat1.xyz;
-                const hitPos = probePos.add(dir.mul(hit.hitDist)).add(hit.hitNormal.mul(0.08));
+                const emissive = sceneEmission(hit.hitMat, mat1);
+                const hitSurface = probePos.add(dir.mul(hit.hitDist));
+                const hitPos = hitSurface.add(hit.hitNormal.mul(0.08));
 
                 const nDotS = max(float(0.0), dot(hit.hitNormal, ctx.uSunDir));
                 const directLit = vec3(0.0).toVar();
@@ -275,6 +296,13 @@ export function createWorldCacheComputeFn(
                     directLit.assign(ctx.uSunColor.mul(nDotS).mul(sunVis.transmittance));
                   });
                 });
+                directLit.addAssign(
+                  sampleOneLocalLight(
+                    { position: hitSurface, normal: hit.hitNormal, shadowOrigin: hitPos },
+                    localLightPickNoise(idx.mul(uint(rayCount)).add(uint(rIdx)), ctx.uFrameIndex),
+                    LOCAL_LIGHT_GI_SHADOW_STEPS,
+                  ),
+                );
 
                 const prevBounce = sampleProbeCache(
                   hitPos,
@@ -315,10 +343,9 @@ export function createScreenGiComputeFn(
   history: GiTextureSet,
   write: GiTextureSet,
 ) {
-  const { sampleProbeCache, traceRay, traceVisibilityRay } = createGpuRayHelpers(
-    ctx,
-    cacheReadNode,
-  );
+  const { sampleOneLocalLight, sampleProbeCache, traceRay, traceVisibilityRay } =
+    createGpuRayHelpers(ctx, cacheReadNode);
+  const sceneEmission = createSceneEmission(ctx);
 
   const gAlbedoTex = ctx.gbuffer.textures[0];
   const gNormalTex = ctx.gbuffer.textures[1];
@@ -422,6 +449,8 @@ export function createScreenGiComputeFn(
           const isHitSurface = uint(0).toVar();
           const probeSamplePos = vec3(0.0).toVar();
           const probeSampleNormal = vec3(0.0).toVar();
+          // Where the ray met a surface; `probeSamplePos` is that point lifted off it
+          const hitSurfacePos = vec3(0.0).toVar();
           const hitAlbedo = vec3(0.0).toVar();
           const hitBaseRad = vec3(0.0).toVar();
           // What the ray brings back, and whether it is the sky seen directly. The sums are updated once per
@@ -463,8 +492,9 @@ export function createScreenGiComputeFn(
               hit.hitDynAlbedo,
               mat0.xyz,
             );
-            const emissive = mat1.xyz;
-            const hitPos = rayOrigin.add(rayDir.mul(hit.hitDist)).add(hit.hitNormal.mul(0.08));
+            const emissive = sceneEmission(hit.hitMat, mat1);
+            const hitSurface = rayOrigin.add(rayDir.mul(hit.hitDist));
+            const hitPos = hitSurface.add(hit.hitNormal.mul(0.08));
 
             const hNdotS = max(float(0.0), dot(hit.hitNormal, ctx.uSunDir));
             const bounceSun = vec3(0.0).toVar();
@@ -479,6 +509,7 @@ export function createScreenGiComputeFn(
             isHitSurface.assign(uint(1));
             probeSamplePos.assign(hitPos);
             probeSampleNormal.assign(hit.hitNormal);
+            hitSurfacePos.assign(hitSurface);
             hitAlbedo.assign(albedo);
             hitBaseRad.assign(emissive.add(albedo.mul(bounceSun)));
           });
@@ -491,8 +522,31 @@ export function createScreenGiComputeFn(
               LUMEN_PROBE_SAMPLE_CONFIG,
             );
             If(isHitSurface.equal(uint(1)), () => {
-              // Clamp per-ray indirect spike to prevent firefly speckles from tiny grazing sun patches
-              const rayContrib = min(hitBaseRad.add(hitAlbedo.mul(cacheIrr.mul(0.85))), vec3(4.5));
+              const unclamped = hitBaseRad.add(hitAlbedo.mul(cacheIrr.mul(0.85))).toVar();
+              // The local lights come last, once everything else the ray brings back is known: one light is
+              // picked per ray, the noise left to the temporal accumulation, but only where no pick can reach
+              // the clamp. Where one could, the clamp would cut the picks that came out high and leave the
+              // ones that came out low, so every light is summed there instead.
+              const localLight = sampleOneLocalLight(
+                {
+                  position: hitSurfacePos,
+                  normal: probeSampleNormal,
+                  shadowOrigin: probeSamplePos,
+                },
+                localLightPickNoise(
+                  py.mul(giW).add(px).mul(uint(numRays)).add(uint(i)),
+                  ctx.uFrameIndex,
+                ),
+                LOCAL_LIGHT_GI_SHADOW_STEPS,
+                {
+                  albedo: hitAlbedo,
+                  headroom: vec3(SCREEN_GI_RAY_RADIANCE_MAX).sub(unclamped),
+                },
+              );
+              const rayContrib = min(
+                unclamped.add(hitAlbedo.mul(localLight)),
+                vec3(SCREEN_GI_RAY_RADIANCE_MAX),
+              );
               rayLight.assign(rayContrib.mul(hit.transmittance));
             }).Else(() => {
               rayLight.assign(cacheIrr.mul(hit.transmittance));

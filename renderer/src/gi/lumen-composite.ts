@@ -47,6 +47,7 @@ import {
   EXPOSURE_METER_WIDTH,
 } from '../sky/auto-exposure.ts';
 import { ACES_FIT } from '../sky/tone-curve.ts';
+import { LOCAL_LIGHT_SHADOW_STEPS } from './lumen-local-lights.ts';
 import { sampleMeshSunShadow } from './lumen-mesh-shadow.ts';
 import { createGpuRayHelpers } from './lumen-ray-trace.ts';
 import {
@@ -84,7 +85,10 @@ export function createCompositeQuad(
   cacheReadNode: StorageBufferNode<'vec4'>,
 ): QuadMesh {
   const denoisedGiTex = denoisedGi.total;
-  const { traceRay, traceVisibilityRay } = createGpuRayHelpers(ctx, cacheReadNode);
+  const { forEachLocalLight, traceRay, traceVisibilityRay } = createGpuRayHelpers(
+    ctx,
+    cacheReadNode,
+  );
 
   const gAlbedoTex = ctx.gbuffer.textures[0];
   const gNormalTex = ctx.gbuffer.textures[1];
@@ -313,34 +317,60 @@ export function createCompositeQuad(
       // Share of the surrounding light the surface reflects; the diffuse term gets the rest
       const envBrdf = environmentBrdf(f0, roughness, nDotV).toVar();
 
-      // GGX highlight of the Sun; its width has a floor about the Sun's own angular size
-      const alpha = max(roughness.mul(roughness), float(0.005));
-      const alpha2 = alpha.mul(alpha);
-      const halfVec = normalize(ctx.uSunDir.sub(viewDir));
-      const nDotH = max(dot(worldNormal, halfVec), float(0.0));
-      const vDotH = max(dot(viewDir.negate(), halfVec), float(0.0));
-      const dDenom = nDotH.mul(nDotH).mul(alpha2.sub(1.0)).add(1.0);
-      const distribution = alpha2.div(dDenom.mul(dDenom).mul(Math.PI));
-      const k = alpha.mul(0.5);
-      const visibility = float(0.25).div(
-        nDotL
-          .mul(float(1.0).sub(k))
-          .add(k)
-          .mul(nDotV.mul(float(1.0).sub(k)).add(k)),
-      );
-      const fresnelSun = f0.add(
-        vec3(1.0)
-          .sub(f0)
-          .mul(pow5(float(1.0).sub(vDotH))),
-      );
-      // `sunLight` is an irradiance over pi, so the specular term carries the pi back. Mirror-like finishes
+      // GGX highlight of a light from `lightDir`, per unit of the light: the light values are irradiances over
+      // pi, so the specular term carries the pi back
+      const specularOf = (lightDir: Node<'vec3'>, nDotLight: Node<'float'>, a: Node<'float'>) => {
+        const a2 = a.mul(a);
+        const halfVec = normalize(lightDir.sub(viewDir));
+        const nDotH = max(dot(worldNormal, halfVec), float(0.0));
+        const vDotH = max(dot(viewDir.negate(), halfVec), float(0.0));
+        const dDenom = nDotH.mul(nDotH).mul(a2.sub(1.0)).add(1.0);
+        const distribution = a2.div(dDenom.mul(dDenom).mul(Math.PI));
+        const k = a.mul(0.5);
+        const visibility = float(0.25).div(
+          nDotLight
+            .mul(float(1.0).sub(k))
+            .add(k)
+            .mul(nDotV.mul(float(1.0).sub(k)).add(k)),
+        );
+        const fresnel = f0.add(
+          vec3(1.0)
+            .sub(f0)
+            .mul(pow5(float(1.0).sub(vDotH))),
+        );
+        return fresnel.mul(
+          min(distribution.mul(visibility).mul(nDotLight).mul(Math.PI), float(4.5e4)),
+        );
+      };
+
+      // GGX highlight of the Sun; its width has a floor about the Sun's own angular size. Mirror-like finishes
       // show the Sun's disc itself through their reflection ray, so they get no analytic highlight on top.
-      const highlight = select(
+      const alpha = max(roughness.mul(roughness), float(0.005));
+      const sunSpecular = select(
         mirrors,
-        float(0.0),
-        min(distribution.mul(visibility).mul(nDotL).mul(Math.PI), float(4.5e4)),
+        vec3(0.0),
+        specularOf(ctx.uSunDir, nDotL, alpha).mul(sunLight),
       );
-      const sunSpecular = fresnelSun.mul(sunLight).mul(highlight);
+
+      // Point and spot lights, each with a shadow ray of its own. A highlight widens with the size the bulb
+      // looks from the surface; mirror-like finishes get none, as they reflect the glowing fixture itself.
+      const localLight = vec3(0.0).toVar();
+      const localSpecular = vec3(0.0).toVar();
+      forEachLocalLight(
+        {
+          position: worldPos,
+          normal: worldNormal,
+          shadowOrigin: worldPos.add(worldNormal.mul(0.06)),
+        },
+        LOCAL_LIGHT_SHADOW_STEPS,
+        (s, lit) => {
+          localLight.addAssign(lit.mul(s.nDotL));
+          If(mirrors.not(), () => {
+            const bulbAlpha = min(alpha.add(s.sourceRadius.div(s.dist.mul(2.0))), float(1.0));
+            localSpecular.addAssign(specularOf(s.dir, s.nDotL, bulbAlpha).mul(lit));
+          });
+        },
+      );
 
       // Voxels occlude through the baked vertex AO, meshes through the mesh occlusion passes. The multi-bounce
       // lift takes the occluder to be as light as the surface it shades, which holds in a crease of one
@@ -389,7 +419,7 @@ export function createCompositeQuad(
 
       const diffuse = diffuseAlbedo
         .mul(vec3(1.0).sub(envBrdf))
-        .mul(sunLight.mul(nDotL).add(irradiance));
+        .mul(sunLight.mul(nDotL).add(localLight).add(irradiance));
       // Share of the indirect reflection taken from what a rough finish reflects rather than from the traced
       // rays: none until the traced reflection starts fading out, all of it beyond the roughest traced
       const blur = select(
@@ -403,7 +433,13 @@ export function createCompositeQuad(
       );
       const roughReflection = envBrdf.mul(roughEnvironment).mul(blur);
 
-      outColor.assign(diffuse.add(sunSpecular).add(roughReflection).add(albedo.mul(emissiveBoost)));
+      outColor.assign(
+        diffuse
+          .add(sunSpecular)
+          .add(localSpecular)
+          .add(roughReflection)
+          .add(albedo.mul(emissiveBoost)),
+      );
       applyScanPulseOverlay(ctx, worldPos, worldNormal, outColor);
       debugReflection.assign(roughReflection);
       debugWeight.assign(envBrdf);

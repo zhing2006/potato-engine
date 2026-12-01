@@ -71,6 +71,14 @@ import {
   createWorldCacheComputeFn,
 } from './lumen-gi-passes.ts';
 import {
+  compareLocalLights,
+  LOCAL_LIGHT_FLOATS,
+  LOCAL_LIGHT_VEC4_COUNT,
+  type LocalLight,
+  MAX_LOCAL_LIGHTS,
+  packLocalLights,
+} from './lumen-local-lights.ts';
+import {
   createMeshAoBlurComputeFn,
   createMeshAoTileComputeFn,
   createMeshAoTileSpreadComputeFn,
@@ -113,6 +121,7 @@ import {
 } from './lumen-types.ts';
 import type { WorldCacheGridSpec } from './world-cache-grid.ts';
 
+export { type LocalLight, MAX_LOCAL_LIGHTS } from './lumen-local-lights.ts';
 export type {
   LumenGiOptions,
   LumenGiRuntimeOptions,
@@ -215,6 +224,21 @@ export class LumenGiPipeline {
   private readonly meshShadow: MeshSunShadowMap;
   private readonly screenDispatch2D: [number, number, number] = [1, 1, 1];
   private readonly glossyDispatch2D: [number, number, number] = [1, 1, 1];
+
+  // Point and spot lights (see `lumen-local-lights.ts`): what the host set, and the packed copy the shaders read
+  private localLights: readonly LocalLight[] = [];
+  private localLightsDirty = false;
+  private readonly localLightArray = new Float32Array(MAX_LOCAL_LIGHTS * LOCAL_LIGHT_FLOATS);
+  private readonly localLightScratch = new Float32Array(MAX_LOCAL_LIGHTS * LOCAL_LIGHT_FLOATS);
+  // Index in `localLights` of each packed light, so a different light in a slot is not taken for one moving
+  private readonly localLightSources = new Int32Array(MAX_LOCAL_LIGHTS);
+  private readonly localLightSourceScratch = new Int32Array(MAX_LOCAL_LIGHTS);
+  private readonly localLightAttr = new StorageBufferAttribute(this.localLightArray, 4);
+  private readonly localLightNode = storage(
+    this.localLightAttr,
+    'vec4',
+    MAX_LOCAL_LIGHTS * LOCAL_LIGHT_VEC4_COUNT,
+  ).toReadOnly();
 
   private _giSmoothness = 0.5;
   private cacheSteadyAlpha = 0.0387;
@@ -568,6 +592,62 @@ export class LumenGiPipeline {
     this.uniforms.uMaxHistoryFrames.value = 8.0;
   }
 
+  /**
+   * Replaces the point and spot lights; call again whenever one of them changes. Up to `MAX_LOCAL_LIGHTS` are
+   * lit, the ones reaching nearest the camera when there are more. A light is known by its index, so keep each
+   * at the same index from call to call. A light that comes or goes, jumps more than half its range in one
+   * call, or changes its colour, brightness, reach, cone or shadows, shortens the GI and reflection histories
+   * for a while so the bounced and reflected light catch up. One that only moves or turns does not: its bounced
+   * light trails it as the history catches up, rather than the bounced light of the whole screen turning noisy
+   * for as long as it moves.
+   */
+  setLocalLights(lights: readonly LocalLight[]): void {
+    this.localLights = lights;
+    this.localLightsDirty = true;
+  }
+
+  get localLightCount(): number {
+    return this.uniforms.uLocalLightCount.value;
+  }
+
+  /**
+   * Packs the lights for this frame and uploads them when they changed; unless they only moved, the GI is also
+   * told to adapt quickly. With more lights than fit, which ones are lit depends on the camera, so they are
+   * packed every frame.
+   */
+  private syncLocalLights(): void {
+    if (!this.localLightsDirty && this.localLights.length <= MAX_LOCAL_LIGHTS) return;
+    this.localLightsDirty = false;
+    const cam = this.uniforms.uCameraPos.value;
+    const scratch = this.localLightScratch;
+    scratch.fill(0);
+    const count = packLocalLights(
+      this.localLights,
+      [cam.x, cam.y, cam.z],
+      scratch,
+      this.localLightSourceScratch,
+    );
+    const change = compareLocalLights(
+      {
+        data: this.localLightArray,
+        sources: this.localLightSources,
+        count: this.uniforms.uLocalLightCount.value,
+      },
+      { data: scratch, sources: this.localLightSourceScratch, count },
+    );
+    if (change === 'same') return;
+    this.localLightArray.set(scratch);
+    this.localLightSources.set(this.localLightSourceScratch);
+    this.localLightAttr.needsUpdate = true;
+    this.uniforms.uLocalLightCount.value = count;
+    if (change === 'changed') {
+      this.markWorldEdited();
+      // The glossy reflections too: their own check for a change compares brightness only, and would keep
+      // a light's old colour for most of their history when only its colour changed
+      this.uniforms.uReflectionMaxHistory.value = GLOSSY_HISTORY_EDIT_FRAMES;
+    }
+  }
+
   resize(width: number, height: number): void {
     const w = Math.max(1, Math.floor(width));
     const h = Math.max(1, Math.floor(height));
@@ -667,6 +747,7 @@ export class LumenGiPipeline {
       this.markWorldEdited();
     }
     this.uniforms.uFrameIndex.value = this.frameCounter++;
+    this.syncLocalLights();
 
     // Smoothly relax back to configured steady-state probe blend & SVGF history depth
     this.uniforms.uCacheBlendAlpha.value = Math.max(
@@ -887,6 +968,7 @@ export class LumenGiPipeline {
       reflectionTex: this.reflectionTex,
       meshAoTex: this.meshAoTex,
       meshShadowTex: this.meshShadow.target.texture,
+      localLights: this.localLightNode,
       materialProp: (mat, slot) => readMaterialProp(this.gpuBuffers, mat, slot),
     };
   }

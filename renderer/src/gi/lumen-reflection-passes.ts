@@ -30,6 +30,7 @@ import {
   vec4,
 } from 'three/tsl';
 import type { Node, StorageBufferNode, StorageTexture } from 'three/webgpu';
+import { LOCAL_LIGHT_GI_SHADOW_STEPS } from './lumen-local-lights.ts';
 import { createGpuRayHelpers } from './lumen-ray-trace.ts';
 import {
   decodeGlossyNormal,
@@ -81,7 +82,7 @@ export function createReflectionComputeFn(
   reflectionWriteTex: StorageTexture,
   glossyPass: boolean,
 ) {
-  const { sampleProbeCache, traceRay, traceVisibilityRay } = createGpuRayHelpers(
+  const { forEachLocalLight, sampleProbeCache, traceRay, traceVisibilityRay } = createGpuRayHelpers(
     ctx,
     cacheReadNode,
   );
@@ -246,9 +247,8 @@ export function createReflectionComputeFn(
         }).Else(() => {
           const hitMat0 = ctx.materialProp(reflHit.hitMat, 0);
           const hitMat1 = ctx.materialProp(reflHit.hitMat, 1);
-          const hitPos = reflOrigin
-            .add(rayDir.mul(reflHit.hitDist))
-            .add(reflHit.hitNormal.mul(0.08));
+          const hitSurface = reflOrigin.add(rayDir.mul(reflHit.hitDist));
+          const hitPos = hitSurface.add(reflHit.hitNormal.mul(0.08));
           const hitNDotS = max(float(0.0), dot(reflHit.hitNormal, ctx.uSunDir));
           const hitSun = vec3(0.0).toVar();
           If(hitNDotS.greaterThan(0.01), () => {
@@ -257,8 +257,22 @@ export function createReflectionComputeFn(
               hitSun.assign(ctx.uSunColor.mul(hitNDotS).mul(hitVis.transmittance));
             });
           });
+          forEachLocalLight(
+            { position: hitSurface, normal: reflHit.hitNormal, shadowOrigin: hitPos },
+            LOCAL_LIGHT_GI_SHADOW_STEPS,
+            (s, lit) => {
+              hitSun.addAssign(lit.mul(s.nDotL));
+            },
+          );
           const hitGi = sampleProbeCache(hitPos, reflHit.hitNormal, LUMEN_PROBE_SAMPLE_CONFIG);
-          reflRadiance.assign(hitMat1.xyz.add(hitMat0.xyz.mul(hitSun.add(hitGi))));
+          // A glossy ray leaves out the glow of a light's fixture (glowOnly) as it does the Sun's disc: on a
+          // glossy finish that light's highlight is the analytic one
+          const hitEmission = select(
+            reflDiscGain.greaterThan(0.5),
+            hitMat1.xyz,
+            hitMat1.xyz.mul(ctx.materialProp(reflHit.hitMat, 3).z),
+          );
+          reflRadiance.assign(hitEmission.add(hitMat0.xyz.mul(hitSun.add(hitGi))));
           reflDist.assign(max(reflHit.hitDist, float(1e-3)));
         });
         const radiance = reflRadiance.mul(reflHit.transmittance).toVar();

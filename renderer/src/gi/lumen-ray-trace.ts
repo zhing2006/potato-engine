@@ -18,6 +18,7 @@ import {
 } from 'three/tsl';
 import type { Node, StorageBufferNode } from 'three/webgpu';
 import { DYNAMIC_GI_OBB_VEC4_COUNT } from './gpu-voxel-buffer.ts';
+import { createLocalLightHelpers } from './lumen-local-lights.ts';
 import type { LumenPassContext } from './lumen-types.ts';
 import { createVisibilityTraceHelpers } from './lumen-visibility-trace.ts';
 import { createVoxelSamplingHelpers, type VoxelSamplingHelpers } from './lumen-voxel-sampling.ts';
@@ -686,8 +687,14 @@ export function createGpuRayHelpers(
     sampling,
     cacheReadNode,
   );
+  const { forEachLocalLight, sampleOneLocalLight } = createLocalLightHelpers(
+    ctx,
+    traceVisibilityRay,
+  );
 
   return {
+    forEachLocalLight,
+    sampleOneLocalLight,
     isDynamicPointOccupied: sampling.isDynamicPointOccupied,
     isOpaqueMat: sampling.isOpaqueMat,
     isWorldPointOccupied: sampling.isWorldPointOccupied,

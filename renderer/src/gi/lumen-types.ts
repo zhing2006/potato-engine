@@ -24,6 +24,7 @@ import {
   type ComputeNode,
   type Node,
   type RenderTarget,
+  type StorageBufferNode,
   type StorageTexture,
   type Texture,
   Vector2,
@@ -448,6 +449,8 @@ export function createLumenUniforms() {
     uMeshShadowAxisY: uniform(new Vector4(0, 0, 0, 0)),
     uMeshShadowDepth: uniform(new Vector4(0, 1, 0, 0)),
     uMeshShadowParams: uniform(new Vector4(1, 1, 0, 1)),
+    /** How many lights of `localLights` are lit this frame (see `lumen-local-lights.ts`). */
+    uLocalLightCount: uniform(0),
   };
 }
 
@@ -467,6 +470,8 @@ export interface LumenPassContext extends LumenUniforms {
   readonly meshAoTex: StorageTexture;
   /** Distance of the nearest caster from the shadow camera's plane, 0 where none (see `lumen-mesh-shadow.ts`). */
   readonly meshShadowTex: Texture;
+  /** Point and spot lights, `LOCAL_LIGHT_VEC4_COUNT` vec4s each (layout in `packLocalLights`). */
+  readonly localLights: StorageBufferNode<'vec4'>;
   materialProp(mat: Node<'uint'>, slot: 0 | 1 | 2 | 3): Node<'vec4'>;
 }
 

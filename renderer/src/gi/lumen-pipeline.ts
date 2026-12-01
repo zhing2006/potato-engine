@@ -23,9 +23,11 @@ import {
   type ComputeNode,
   type DataArrayTexture,
   FloatType,
+  Frustum,
   HalfFloatType,
   type InstancedMesh,
   LinearMipmapLinearFilter,
+  Matrix4,
   MeshBasicNodeMaterial,
   type MRTNode,
   NearestFilter,
@@ -34,6 +36,7 @@ import {
   type QuadMesh,
   RenderTarget,
   type Scene,
+  Sphere,
   StorageBufferAttribute,
   type StorageBufferNode,
   StorageTexture,
@@ -68,12 +71,27 @@ import {
   createWorldCacheComputeFn,
 } from './lumen-gi-passes.ts';
 import {
+  createMeshAoBlurComputeFn,
+  createMeshAoTileComputeFn,
+  createMeshAoTileSpreadComputeFn,
+  createMeshAoTraceComputeFn,
+  MESH_AO_RADIUS_METERS,
+  MESH_AO_TILE_PX,
+} from './lumen-mesh-ao-passes.ts';
+import {
+  collectSceneMeshes,
+  MESH_GBUFFER_MATERIAL_FLAG,
+  type SceneMesh,
+} from './lumen-mesh-scene.ts';
+import { MeshSunShadowMap } from './lumen-mesh-shadow.ts';
+import {
   createReflectionComputeFn,
   createReflectionFilterComputeFn,
   createReflectionPostBlurComputeFn,
   createReflectionTemporalComputeFn,
 } from './lumen-reflection-passes.ts';
 import {
+  clearOnDraw,
   createLumenUniforms,
   EXPOSURE_METER_INTERVAL_MS,
   GI_TEXTURE_KEYS,
@@ -82,6 +100,7 @@ import {
   GLOSSY_HISTORY_EDIT_FRAMES,
   GLOSSY_HISTORY_MAX_FRAMES,
   type LumenGiOptions,
+  type LumenGiRuntimeOptions,
   type LumenPassContext,
   MIRROR_MAX_ROUGHNESS,
   REFLECTION_DEBUG_VIEW_INDEX,
@@ -94,7 +113,12 @@ import {
 } from './lumen-types.ts';
 import type { WorldCacheGridSpec } from './world-cache-grid.ts';
 
-export type { LumenGiOptions, ReflectionDebugView, ScanPulseState } from './lumen-types.ts';
+export type {
+  LumenGiOptions,
+  LumenGiRuntimeOptions,
+  ReflectionDebugView,
+  ScanPulseState,
+} from './lumen-types.ts';
 
 /**
  * Kind of surface a G-Buffer pixel holds, stored in the `velocity` target's w channel. The target clears to 0,
@@ -178,6 +202,17 @@ export class LumenGiPipeline {
   /** Resources of the glossy reflections; not allocated while they are off. */
   private stochasticGlossy: StochasticGlossy | null = null;
   private reflectionPingPong = 0;
+  /** What the mesh occlusion passes resolve to and the composite reads; r = share of the ambient light left. */
+  private meshAoTex: StorageTexture;
+  /** Resources of the mesh occlusion passes; not allocated while they are off. */
+  private meshAo: { textures: StorageTexture[]; passes: ComputeNode[] } | null = null;
+  private meshAoEnabled = true;
+  private meshShadowsEnabled = true;
+  /** The meshes drawn with a mesh G-Buffer material this frame, for the occlusion and the shadow map. */
+  private readonly sceneMeshes: SceneMesh[] = [];
+  private readonly viewFrustum = new Frustum();
+  /** Sun shadow map of the textured meshes; shrunk to one texel while mesh shadows are off. */
+  private readonly meshShadow: MeshSunShadowMap;
   private readonly screenDispatch2D: [number, number, number] = [1, 1, 1];
   private readonly glossyDispatch2D: [number, number, number] = [1, 1, 1];
 
@@ -353,14 +388,33 @@ export class LumenGiPipeline {
     this.atrousPing = this.createGiTextureSet(false);
     this.atrousPong = this.createGiTextureSet(false);
     this.reflectionTex = this.createGiStorageTex(this.width, this.height);
+    this.meshAoTex = this.createMeshAoStorageTex(this.width, this.height);
+    this.meshShadow = new MeshSunShadowMap(this.uniforms);
 
-    this.setGiSmoothness(options.giSmoothness ?? 0.5);
-    this.setGlossyReflections(options.glossyReflections ?? true);
+    this.setRuntimeOptions({
+      giSmoothness: options.giSmoothness ?? 0.5,
+      glossyReflections: options.glossyReflections ?? true,
+      meshOcclusion: options.meshOcclusion ?? true,
+      meshShadows: options.meshShadows ?? true,
+    });
     this.buildComputeAndCompositePipelines();
   }
 
   get giSmoothness(): number {
     return this._giSmoothness;
+  }
+
+  /**
+   * Applies the options that can change while the pipeline runs, such as a quality preset's. Options left out
+   * keep their current values.
+   */
+  setRuntimeOptions(options: LumenGiRuntimeOptions): void {
+    if (options.giSmoothness !== undefined) this.setGiSmoothness(options.giSmoothness);
+    if (options.glossyReflections !== undefined) {
+      this.setGlossyReflections(options.glossyReflections);
+    }
+    if (options.meshOcclusion !== undefined) this.setMeshOcclusion(options.meshOcclusion);
+    if (options.meshShadows !== undefined) this.setMeshShadows(options.meshShadows);
   }
 
   get glossyReflections(): boolean {
@@ -379,6 +433,38 @@ export class LumenGiPipeline {
     this.glossyEnabled = enabled;
     // Before the first build there is nothing to replace
     if (this.computeReflectionFromA) this.buildGlossyResources();
+  }
+
+  get meshOcclusion(): boolean {
+    return this.meshAoEnabled;
+  }
+
+  /**
+   * Turns the occlusion by meshes on or off (see `LumenGiOptions.meshOcclusion`). Turning it off frees the
+   * textures its passes work in; turning it back on builds the passes again, which compile on first use.
+   */
+  setMeshOcclusion(enabled: boolean): void {
+    this.uniforms.uMeshAoEnabled.value = enabled ? 1 : 0;
+    if (enabled === this.meshAoEnabled) return;
+    this.meshAoEnabled = enabled;
+    // Off, the texture the composite reads shrinks to one texel, which it then does not read. The typings
+    // ask for a depth, which a 2D texture ignores.
+    this.meshAoTex.setSize(enabled ? this.width : 1, enabled ? this.height : 1, 1);
+    // Before the first build there is nothing to replace
+    if (this.computeReflectionFromA) this.buildMeshAoResources();
+  }
+
+  get meshShadows(): boolean {
+    return this.meshShadowsEnabled;
+  }
+
+  /**
+   * Turns the sun shadows of meshes on or off (see `LumenGiOptions.meshShadows`). Off, the shadow map shrinks
+   * to one texel; back on, it is allocated again at full size.
+   */
+  setMeshShadows(enabled: boolean): void {
+    this.meshShadowsEnabled = enabled;
+    this.meshShadow.setEnabled(enabled);
   }
 
   /**
@@ -514,6 +600,9 @@ export class LumenGiPipeline {
     this.atrousPing = this.createGiTextureSet(false);
     this.atrousPong = this.createGiTextureSet(false);
     this.reflectionTex = this.createGiStorageTex(w, h);
+    this.meshAoTex = this.meshAoEnabled
+      ? this.createMeshAoStorageTex(w, h)
+      : this.createMeshAoStorageTex(1, 1);
     this.frameCounter = 0;
     this.resetScreenHistoryNextFrame = true;
 
@@ -596,11 +685,10 @@ export class LumenGiPipeline {
     const prevMrt = renderer.getMRT();
     const prevClearColor = renderer.getClearColor(_clearCol);
     const prevClearAlpha = renderer.getClearAlpha();
-
+    const restoreClear = clearOnDraw(renderer);
     renderer.setRenderTarget(this.gbuffer);
     renderer.setMRT(this.gbufferMrtNode);
     renderer.setClearColor(0x000000, 0);
-    renderer.clear(true, true, false);
     renderer.render(scene, camera);
 
     // 1b. Nearest see-through surface per pixel. With no glass around, the target only needs clearing once
@@ -608,14 +696,24 @@ export class LumenGiPipeline {
     if (glassScene || this.glassTargetHasContent) {
       renderer.setRenderTarget(this.glassTarget);
       renderer.setMRT(this.glassMrtNode);
-      renderer.clear(true, true, false);
       if (glassScene) renderer.render(glassScene, camera);
+      else renderer.clear(true, true, false);
       this.glassTargetHasContent = glassScene !== null;
     }
+
+    // 1c. Sun shadow map of the meshes
+    gpuTimer?.mark('meshShadow');
+    if (this.meshAoEnabled || this.meshShadowsEnabled) {
+      collectSceneMeshes(scene, this.sceneMeshes);
+    } else {
+      this.sceneMeshes.length = 0;
+    }
+    this.meshShadow.render(renderer, scene, this.sceneMeshes);
 
     renderer.setMRT(prevMrt);
     renderer.setRenderTarget(prevTarget);
     renderer.setClearColor(prevClearColor, prevClearAlpha);
+    restoreClear();
 
     // 2. GI Evaluation + Configurable Multi-Pass SVGF Ā-Trous Wavelet Denoising
     gpuTimer?.mark('worldCache');
@@ -713,6 +811,14 @@ export class LumenGiPipeline {
     gpuTimer?.mark('screenGi');
     renderer.compute(this.computeGuideHistory!, this.giDispatch2D);
 
+    // With no mesh near the view the occlusion is 1 everywhere, and the composite is told not to read it
+    const meshAoActive = this.meshAo !== null && this.anyMeshNearView(camera);
+    this.uniforms.uMeshAoEnabled.value = meshAoActive ? 1 : 0;
+    if (meshAoActive) {
+      gpuTimer?.mark('meshAo');
+      renderer.compute(this.meshAo!.passes);
+    }
+
     // 3. Full-Res Crisp Sun Shadow + Demodulated GI Upsample Composite
     gpuTimer?.mark('composite');
     const activeComposite = this.cachePingPong === 1 ? this.compositeQuadB! : this.compositeQuadA!;
@@ -754,6 +860,19 @@ export class LumenGiPipeline {
     this._lastSimWorld = simWorld;
   }
 
+  /** Whether a mesh, or the reach of its occlusion around it, is within the camera's view. */
+  private anyMeshNearView(camera: PerspectiveCamera): boolean {
+    if (this.sceneMeshes.length === 0) return false;
+    _viewProjection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+    this.viewFrustum.setFromProjectionMatrix(_viewProjection, camera.coordinateSystem);
+    for (const { sphere } of this.sceneMeshes) {
+      _meshReach.copy(sphere);
+      _meshReach.radius += MESH_AO_RADIUS_METERS;
+      if (this.viewFrustum.intersectsSphere(_meshReach)) return true;
+    }
+    return false;
+  }
+
   private getPassContext(): LumenPassContext {
     return {
       ...this.uniforms,
@@ -766,6 +885,8 @@ export class LumenGiPipeline {
       prevWorldPosTex: this.prevWorldPosTex,
       prevNormalTex: this.prevNormalTex,
       reflectionTex: this.reflectionTex,
+      meshAoTex: this.meshAoTex,
+      meshShadowTex: this.meshShadow.target.texture,
       materialProp: (mat, slot) => readMaterialProp(this.gpuBuffers, mat, slot),
     };
   }
@@ -853,6 +974,7 @@ export class LumenGiPipeline {
       this.computeReflectionFromA!,
       this.computeReflectionFromB!,
       ...this.glossyComputeNodes(),
+      ...(this.meshAo?.passes ?? []),
     ];
 
     if (options.foregroundProbeWriteNode) {
@@ -879,6 +1001,8 @@ export class LumenGiPipeline {
         renderer.setMRT(this.glassMrtNode);
         await renderer.compileAsync(options.glassScene, camera);
       }
+      collectSceneMeshes(scene, this.sceneMeshes);
+      await this.meshShadow.compileAsync(renderer, scene, this.sceneMeshes);
     } finally {
       renderer.setMRT(prevMrt);
       renderer.setRenderTarget(prevTarget);
@@ -1014,6 +1138,7 @@ export class LumenGiPipeline {
     this.disposeComputeAndCompositePipelines();
     this.disposeScreenTargets();
     this.meterTarget.dispose();
+    this.meshShadow.dispose();
     this.voxelMaterial.dispose();
     this.glassMaterial.dispose();
     if (this.probeDebugMesh) {
@@ -1046,6 +1171,7 @@ export class LumenGiPipeline {
     this.computeReflectionFromA?.dispose();
     this.computeReflectionFromB?.dispose();
     this.disposeGlossyResources();
+    this.disposeMeshAoResources();
 
     this.computeProbeMasksA = undefined;
     this.computeProbeMasksB = undefined;
@@ -1106,6 +1232,7 @@ export class LumenGiPipeline {
     this.prevWorldPosTex.dispose();
     this.prevNormalTex.dispose();
     this.reflectionTex.dispose();
+    this.meshAoTex.dispose();
   }
 
   private createGBufferTarget(w: number, h: number): RenderTarget {
@@ -1158,6 +1285,16 @@ export class LumenGiPipeline {
     return st;
   }
 
+  /** 8 bits per channel: the texture holds a share between 0 and 1. */
+  private createMeshAoStorageTex(w: number, h: number): StorageTexture {
+    const st = new StorageTexture(w, h);
+    st.minFilter = NearestFilter;
+    st.magFilter = NearestFilter;
+    st.generateMipmaps = false;
+    st.mipmapsAutoUpdate = false;
+    return st;
+  }
+
   private createReflectionHistory(): ReflectionHistory {
     return {
       radiance: this.createGiFloatStorageTex(this.width, this.height),
@@ -1188,8 +1325,11 @@ export class LumenGiPipeline {
   /**
    * Material for a textured triangle mesh placed in the main scene next to the voxels. It writes the same
    * G-Buffer the voxel material does, so the mesh receives sunlight, shadows, sky light, bounce light and
-   * exposure exactly like a voxel surface. Every ray traces voxels only: the mesh casts no shadow, bounces no
-   * light and does not show up in reflections.
+   * exposure exactly like a voxel surface. Every ray traces voxels only: the mesh bounces no light and does not
+   * show up in reflections. Its sun shadow comes from a shadow map of the meshes (see
+   * `LumenGiOptions.meshShadows`), which picks up every mesh drawn with this material by itself; the ambient
+   * light it keeps from the surfaces around it and from its own crevices is added in screen space (see
+   * `LumenGiOptions.meshOcclusion`).
    *
    * The material does not depend on a pipeline instance, so it stays valid across `replaceSimulation`.
    * The caller owns it and the texture and disposes both.
@@ -1208,9 +1348,10 @@ export class LumenGiPipeline {
     const emissiveLuma = float(options.emissiveStrength ?? 0);
 
     const material = new MeshBasicNodeMaterial();
+    material.userData[MESH_GBUFFER_MATERIAL_FLAG] = true;
     material.colorNode = vec4(texel.xyz, 1.0);
     material.mrtNode = mrt({
-      // A mesh has no baked vertex AO
+      // A mesh has no baked vertex AO; the mesh occlusion passes find its occlusion on screen
       albedo: vec4(texel.xyz, 1.0),
       normal: vec4(normalWorld.xyz.mul(0.5).add(0.5), roughness),
       worldRelPos: vec4(positionWorld.xyz.sub(cameraPosition), emissiveLuma.add(1.0)),
@@ -1321,6 +1462,7 @@ export class LumenGiPipeline {
     this.computeReflectionFromA.dispatchSize = this.screenDispatch2D;
     this.computeReflectionFromB.dispatchSize = this.screenDispatch2D;
     this.buildGlossyResources();
+    this.buildMeshAoResources();
 
     this.compositeQuadA = createCompositeQuad(ctx, this.atrousPing, this.cacheReadANode);
     this.compositeQuadB = createCompositeQuad(ctx, this.atrousPing, this.cacheReadBNode);
@@ -1332,6 +1474,49 @@ export class LumenGiPipeline {
   private buildGlossyResources(): void {
     this.disposeGlossyResources();
     if (this.glossyEnabled) this.stochasticGlossy = this.createStochasticGlossy();
+  }
+
+  /** Frees the mesh occlusion resources there are, then builds them again if mesh occlusion is on. */
+  private buildMeshAoResources(): void {
+    this.disposeMeshAoResources();
+    if (!this.meshAoEnabled) return;
+    const ctx = this.getPassContext();
+    const tilesX = Math.ceil(this.width / MESH_AO_TILE_PX);
+    const tilesY = Math.ceil(this.height / MESH_AO_TILE_PX);
+    // The mask ends up in `mask`; `maskSpread` holds it between the two passes that spread it
+    const mask = this.createMeshAoStorageTex(tilesX, tilesY);
+    const maskSpread = this.createMeshAoStorageTex(tilesX, tilesY);
+    const traced = this.createGiStorageTex(this.width, this.height);
+    const kernel = (fn: ReturnType<typeof createMeshAoTileComputeFn>) =>
+      computeKernel(fn(), [8, 8, 1]);
+    const maskPasses = [
+      kernel(createMeshAoTileComputeFn(ctx, mask)),
+      kernel(createMeshAoTileSpreadComputeFn(ctx, mask, maskSpread, 'x')),
+      kernel(createMeshAoTileSpreadComputeFn(ctx, maskSpread, mask, 'y')),
+    ];
+    const screenPasses = [
+      kernel(createMeshAoTraceComputeFn(ctx, mask, traced)),
+      kernel(createMeshAoBlurComputeFn(ctx, mask, traced, this.meshAoTex)),
+    ];
+    // All five run in one compute pass, each with its own dispatch size
+    const tileDispatch: [number, number, number] = [
+      Math.ceil(tilesX / 8),
+      Math.ceil(tilesY / 8),
+      1,
+    ];
+    for (const pass of maskPasses) pass.dispatchSize = tileDispatch;
+    for (const pass of screenPasses) pass.dispatchSize = this.screenDispatch2D;
+    this.meshAo = {
+      textures: [mask, maskSpread, traced],
+      passes: [...maskPasses, ...screenPasses],
+    };
+  }
+
+  private disposeMeshAoResources(): void {
+    if (!this.meshAo) return;
+    for (const pass of this.meshAo.passes) pass.dispose();
+    for (const tex of this.meshAo.textures) tex.dispose();
+    this.meshAo = null;
   }
 
   private disposeGlossyResources(): void {
@@ -1435,3 +1620,5 @@ const _forward = new Vector3();
 const _right = new Vector3();
 const _up = new Vector3();
 const _clearCol = new Color();
+const _viewProjection = new Matrix4();
+const _meshReach = new Sphere();

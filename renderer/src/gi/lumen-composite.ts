@@ -47,6 +47,7 @@ import {
   EXPOSURE_METER_WIDTH,
 } from '../sky/auto-exposure.ts';
 import { ACES_FIT } from '../sky/tone-curve.ts';
+import { sampleMeshSunShadow } from './lumen-mesh-shadow.ts';
 import { createGpuRayHelpers } from './lumen-ray-trace.ts';
 import {
   DIELECTRIC_F0,
@@ -67,8 +68,10 @@ import {
  * Final Full-Res Deferred Composite into the linear HDR target:
  * - Voxel-verified 1-pixel T-junction pinhole healing (prevents sky leaks through Greedy Meshing cracks)
  * - Physically based sky behind everything
- * - Native 1:1 full-resolution 0.1m voxel sun shadow ray, tinted by the glass it crosses
- * - 2x2 Plane-Distance Joint-Bilateral Upsample of SVGF-denoised indirect GI
+ * - Native 1:1 full-resolution 0.1m voxel sun shadow ray, tinted by the glass it crosses, times the shadow
+ *   map of the meshes
+ * - 2x2 Plane-Distance Joint-Bilateral Upsample of SVGF-denoised indirect GI, dimmed by the baked vertex AO
+ *   and by the occlusion of meshes
  * - Metallic/roughness shading: a GGX highlight of the Sun, the reflection the reflection pass traced for the
  *   pixel on smooth finishes, and on rough ones the light the screen GI gathered, weighted toward the side the
  *   reflection lobe looks at: the scene's bounced light by its mean direction, the prefiltered sky by the
@@ -219,7 +222,8 @@ export function createCompositeQuad(
       const worldPos = relPosSample.xyz.add(ctx.uCameraPos);
       const emissiveBoost = max(float(0.0), relPosSample.w.sub(1.0));
 
-      // 1. Native Full-Res Crisp 0.1m Voxel + Dynamic OBB Sun Shadow Ray, tinted by glass on the way
+      // 1. Native Full-Res Crisp 0.1m Voxel + Dynamic OBB Sun Shadow Ray, tinted by glass on the way, and
+      // the shadow map of the meshes
       const nDotL = max(float(0.0), dot(worldNormal, ctx.uSunDir));
       const sunLight = vec3(0.0).toVar();
       If(nDotL.greaterThan(0.005), () => {
@@ -230,7 +234,8 @@ export function createCompositeQuad(
           160,
         );
         If(sunVis.clear.equal(uint(1)), () => {
-          sunLight.assign(ctx.uSunColor.mul(sunVis.transmittance));
+          const meshLit = sampleMeshSunShadow(ctx, relPosSample.xyz, worldNormal);
+          sunLight.assign(ctx.uSunColor.mul(sunVis.transmittance).mul(meshLit));
         });
       });
 
@@ -337,7 +342,15 @@ export function createCompositeQuad(
       );
       const sunSpecular = fresnelSun.mul(sunLight).mul(highlight);
 
-      const aoFactor = multiBounceAo(vertAo, albedo).toVar();
+      // Voxels occlude through the baked vertex AO, meshes through the mesh occlusion passes. The multi-bounce
+      // lift takes the occluder to be as light as the surface it shades, which holds in a crease of one
+      // material but not for a mesh on a wall, so the occlusion of meshes is applied as it is.
+      const meshAo = select(
+        ctx.uMeshAoEnabled.greaterThan(0.5),
+        textureLoad(ctx.meshAoTex, surfaceReflCoord).x,
+        float(1.0),
+      );
+      const aoFactor = multiBounceAo(vertAo, albedo).mul(meshAo).toVar();
       const irradiance = indirectIrradiance.mul(aoFactor);
 
       // What a finish too rough to trace reflects: the light the screen GI gathered, weighted toward the

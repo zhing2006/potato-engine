@@ -25,8 +25,11 @@ import {
   type Node,
   type RenderTarget,
   type StorageTexture,
+  type Texture,
   Vector2,
   Vector3,
+  Vector4,
+  type WebGPURenderer,
 } from 'three/webgpu';
 import type { AtmosphereSky } from '../sky/atmosphere-sky.ts';
 import { solveToneCurveToe } from '../sky/tone-curve.ts';
@@ -78,7 +81,23 @@ export interface LumenGiOptions {
    * rough ones do.
    */
   glossyReflections?: boolean;
+  /**
+   * Whether textured meshes darken the ambient light around them and in their own crevices (default true; see
+   * `lumen-mesh-ao-passes.ts`). Off, a mesh receives light but occludes none.
+   */
+  meshOcclusion?: boolean;
+  /**
+   * Whether textured meshes cast sun shadows, onto the voxels and onto each other (default true; see
+   * `lumen-mesh-shadow.ts`). Off, the sun reaches through every mesh.
+   */
+  meshShadows?: boolean;
 }
+
+/** The options a pipeline can switch while it runs (see `LumenGiPipeline.setRuntimeOptions`). */
+export type LumenGiRuntimeOptions = Pick<
+  LumenGiOptions,
+  'giSmoothness' | 'glossyReflections' | 'meshOcclusion' | 'meshShadows'
+>;
 
 // 1D 3x3 Ā-Trous wavelet weights: [1/4, 1/2, 1/4]
 export const ATROUS_KERNEL_1D = [0.25, 0.5, 0.25] as const;
@@ -418,6 +437,17 @@ export function createLumenUniforms() {
     /** Counts the frames glossy rays were traced in; picks the pixel of each 2x2 block that gets the ray. */
     uGlossyFrame: uniform(0),
     uGlossySampleOffset: uniform(new Vector2(0, 0)),
+    /** 1 while the mesh occlusion passes run, 0 while `meshAoTex` holds nothing to read. */
+    uMeshAoEnabled: uniform(1),
+    // Mesh sun shadow map (see `lumen-mesh-shadow.ts`): 1 while it holds casters this frame; how a world
+    // point maps to its texel column and row (dot with xyz, plus w, in 0..1 across the map); toward the Sun in
+    // xyz and the shadow camera's plane along it in w; texels per side, meters per texel and the camera
+    // distance over which the shadows fade out
+    uMeshShadowEnabled: uniform(0),
+    uMeshShadowAxisX: uniform(new Vector4(0, 0, 0, 0)),
+    uMeshShadowAxisY: uniform(new Vector4(0, 0, 0, 0)),
+    uMeshShadowDepth: uniform(new Vector4(0, 1, 0, 0)),
+    uMeshShadowParams: uniform(new Vector4(1, 1, 0, 1)),
   };
 }
 
@@ -433,7 +463,28 @@ export interface LumenPassContext extends LumenUniforms {
   readonly prevWorldPosTex: StorageTexture;
   readonly prevNormalTex: StorageTexture;
   readonly reflectionTex: StorageTexture;
+  /** Share of the ambient light meshes leave each pixel, in r (see `lumen-mesh-ao-passes.ts`). */
+  readonly meshAoTex: StorageTexture;
+  /** Distance of the nearest caster from the shadow camera's plane, 0 where none (see `lumen-mesh-shadow.ts`). */
+  readonly meshShadowTex: Texture;
   materialProp(mat: Node<'uint'>, slot: 0 | 1 | 2 | 3): Node<'vec4'>;
+}
+
+/**
+ * Makes the next draws clear their target's color and depth as they start, whatever the host set, and returns
+ * a function that puts the host's settings back. A draw that clears is one pass; a separate `clear()` before
+ * it would be a pass of its own.
+ */
+export function clearOnDraw(renderer: WebGPURenderer): () => void {
+  const { autoClear, autoClearColor, autoClearDepth } = renderer;
+  renderer.autoClear = true;
+  renderer.autoClearColor = true;
+  renderer.autoClearDepth = true;
+  return () => {
+    renderer.autoClear = autoClear;
+    renderer.autoClearColor = autoClearColor;
+    renderer.autoClearDepth = autoClearDepth;
+  };
 }
 
 /** Reads vec4 slot `slot` (layout in `MaterialRegistry.packGpuLut`) of material `mat` from the lookup texture. */

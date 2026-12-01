@@ -9,6 +9,9 @@
     "node": ">=24.0.0"
   },
   "scripts": {
+    "dev": "node examples/sandbox/scripts/dev.mjs",
+    "build": "pnpm --filter @potato-engine/sandbox build",
+    "preview": "pnpm --filter @potato-engine/sandbox preview",
     "typecheck": "tsc -b",
     "check": "biome check .",
     "check:write": "biome check --write .",

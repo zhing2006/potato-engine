@@ -197,6 +197,22 @@ importers:
         specifier: ^0.21.0
         version: 0.21.0
 
+  examples/sandbox:
+    dependencies:
+      '@potato-engine/core':
+        specifier: workspace:*
+        version: link:../../core
+      '@potato-engine/renderer':
+        specifier: workspace:*
+        version: link:../../renderer
+      three:
+        specifier: ^0.187.0
+        version: 0.187.0
+    devDependencies:
+      vite:
+        specifier: ^8.4.0
+        version: 8.4.0(@types/node@24.19.4)
+
   renderer:
     dependencies:
       '@potato-engine/core':

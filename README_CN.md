@@ -28,20 +28,25 @@
 
 ```mermaid
 flowchart TB
+  Sandbox["@potato-engine/sandbox<br/>交互式 WebGPU 沙盒"]
   Renderer["@potato-engine/renderer<br/>WebGPU · TSL · Lumen GI + 反射 · 大气天空 · Worker 网格池"]
   Tools["@potato-engine/tools<br/>CLI .glb 实心体素化烘焙 -> .vmap"]
   Core["@potato-engine/core<br/>无头 60Hz 仿真 · 稀疏体素 · DDA · Rapier3D SIMD"]
 
+  Sandbox --> Renderer
+  Sandbox --> Core
   Renderer --> Core
   Tools --> Core
 ```
 
 ```text
 potato-engine/
-├── core/        # @potato-engine/core：无头体素存储、CSG、.vox/.glb 导入、DDA 射线、Rapier3D 物理仿真
-├── renderer/    # @potato-engine/renderer：WebGPU 守卫、Worker 贪心网格、Lumen GI + SVGF、大气天空、清深度前景层、3D 音效
-├── tools/       # @potato-engine/tools：离线 .glb -> .vmap 二进制体素包烘焙 CLI（potato-voxelize）
-└── patches/     # 面向 Three.js r187 WebGPU 的 @takram/three-atmosphere 与 @takram/three-geospatial 兼容补丁
+├── core/              # @potato-engine/core：无头体素存储、CSG、.vox/.glb 导入、DDA 射线、Rapier3D 物理仿真
+├── renderer/          # @potato-engine/renderer：WebGPU 守卫、Worker 贪心网格、Lumen GI + SVGF、大气天空、清深度前景层、3D 音效
+├── tools/             # @potato-engine/tools：离线 .glb -> .vmap 二进制体素包烘焙 CLI（potato-voxelize）
+├── examples/
+│   └── sandbox/       # @potato-engine/sandbox：交互式 WebGPU 沙盒，用于验证引擎功能和测试性能
+└── patches/           # 面向 Three.js r187 WebGPU 的 @takram/three-atmosphere 与 @takram/three-geospatial 兼容补丁
 ```
 
 ---
@@ -61,6 +66,12 @@ potato-engine/
 # 安装工作区依赖
 pnpm install
 
+# 启动交互式 WebGPU 沙盒（默认 http://localhost:5173）
+pnpm dev
+
+# 构建沙盒生产包
+pnpm build
+
 # 并行运行全工作区 Vitest 单元与物理测试套件
 pnpm test
 
@@ -70,6 +81,19 @@ pnpm typecheck
 # 运行 Biome 代码格式与静态检查
 pnpm check
 ```
+
+> _提示：这些脚本不会自动安装依赖。引擎作为某个游戏的子模块检出时，请在游戏仓库根目录安装依赖、运行测试和检查；`pnpm dev` 与 `pnpm build` 在这里也能直接用。_
+
+### 沙盒操作说明
+
+| 按键 / 操作               | 说明                                                                          |
+| :------------------------ | :---------------------------------------------------------------------------- |
+| **点击画面** / `ESC`      | 锁定 / 解锁鼠标自由视角                                                       |
+| `W` `A` `S` `D` + `Shift` | 移动镜头（飞行模式下 `Space` 上升 / `C` 下降；步行模式下 `Space` 跳跃）       |
+| **鼠标左键**              | `0.25m` 精准凿洞（可在暗室墙面开孔测试阳光射入与多次反弹亮屋）                |
+| **鼠标右键**              | `0.75m` 爆破拆除（可炸断承重柱触发屋顶坍塌，或对落地断墙二次破坏）            |
+| `G`                       | 切换 **自由飞行** / **体素碰撞步行** 模式（自动跨越 `≤ 0.32m` 碎石台阶）      |
+| **右上角调试面板**        | 一键破墙漏光与断柱塌顶演示、`32³` / `16³` 区块对比、`.vox` 与 `.glb` 实体生成 |
 
 ---
 

@@ -2,6 +2,7 @@ packages:
   - "core"
   - "renderer"
   - "tools"
+  - "examples/*"
 
 # The renderer only imports the '/webgpu' entries of the takram packages, which need neither React nor
 # postprocessing, so those peers are marked optional to keep them out of the install.
@@ -22,3 +23,8 @@ patchedDependencies:
   "@takram/three-geospatial@0.9.1": patches/@takram__three-geospatial@0.9.1.patch
 
 shellEmulator: true
+
+# Scripts run without installing first. The engine is also checked out as a submodule of a game whose own
+# workspace installs it; an install from here would relink the engine's packages away from that workspace.
+# Run `pnpm install` yourself in a standalone checkout.
+verifyDepsBeforeRun: false

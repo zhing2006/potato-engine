@@ -9,6 +9,9 @@
     },
     {
       "path": "./tools"
+    },
+    {
+      "path": "./examples/sandbox"
     }
   ]
 }

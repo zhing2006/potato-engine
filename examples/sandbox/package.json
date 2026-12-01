@@ -1,0 +1,19 @@
+{
+  "name": "@potato-engine/sandbox",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@potato-engine/core": "workspace:*",
+    "@potato-engine/renderer": "workspace:*",
+    "three": "^0.187.0"
+  },
+  "devDependencies": {
+    "vite": "^8.4.0"
+  }
+}

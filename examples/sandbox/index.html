@@ -1,0 +1,881 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Potato Engine Sandbox (WebGPU)</title>
+    <style>
+      :root {
+        --bg-glass: rgba(10, 14, 22, 0.78);
+        --bg-card: rgba(255, 255, 255, 0.035);
+        --bg-btn: rgba(30, 41, 59, 0.72);
+        --bg-btn-hover: rgba(51, 65, 85, 0.9);
+        --border-subtle: rgba(148, 163, 184, 0.16);
+        --border-strong: rgba(148, 163, 184, 0.28);
+        --text-primary: #f1f5f9;
+        --text-secondary: #94a3b8;
+        --text-muted: #64748b;
+        --accent: #38bdf8;
+        --accent-dim: rgba(56, 189, 248, 0.18);
+        --amber: #f59e0b;
+        --amber-dim: rgba(245, 158, 11, 0.16);
+        --emerald: #34d399;
+        --danger: #f87171;
+        --radius-lg: 12px;
+        --radius-md: 8px;
+        --radius-sm: 6px;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #070a10;
+        color: var(--text-primary);
+        font-family:
+          'Inter',
+          system-ui,
+          -apple-system,
+          BlinkMacSystemFont,
+          'Segoe UI',
+          sans-serif;
+        user-select: none;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      #app {
+        position: relative;
+        width: 100%;
+        height: 100%;
+      }
+
+      #viewport {
+        display: block;
+        width: 100%;
+        height: 100%;
+        cursor: crosshair;
+      }
+
+      /* Precision Crosshair */
+      #crosshair {
+        position: fixed;
+        left: 50%;
+        top: 50%;
+        width: 22px;
+        height: 22px;
+        transform: translate(-50%, -50%);
+        pointer-events: none;
+        opacity: 0.35;
+        transition: opacity 160ms ease;
+      }
+      body.pointer-locked #crosshair {
+        opacity: 0.92;
+      }
+      #crosshair span {
+        position: absolute;
+        background: rgba(255, 255, 255, 0.92);
+        box-shadow: 0 0 3px rgba(0, 0, 0, 0.85);
+        border-radius: 1px;
+      }
+      #crosshair .ch-top {
+        left: 10px;
+        top: 1px;
+        width: 2px;
+        height: 6px;
+      }
+      #crosshair .ch-bottom {
+        left: 10px;
+        bottom: 1px;
+        width: 2px;
+        height: 6px;
+      }
+      #crosshair .ch-left {
+        top: 10px;
+        left: 1px;
+        width: 6px;
+        height: 2px;
+      }
+      #crosshair .ch-right {
+        top: 10px;
+        right: 1px;
+        width: 6px;
+        height: 2px;
+      }
+      #crosshair .ch-dot {
+        left: 10px;
+        top: 10px;
+        width: 2px;
+        height: 2px;
+        background: var(--accent);
+      }
+
+      /* Left Telemetry HUD */
+      #hud-panel {
+        position: fixed;
+        top: 14px;
+        left: 14px;
+        width: 276px;
+        padding: 12px 14px;
+        background: var(--bg-glass);
+        border: 1px solid var(--border-subtle);
+        border-radius: var(--radius-lg);
+        backdrop-filter: blur(12px);
+        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42);
+        pointer-events: none;
+        transition: opacity 180ms ease;
+      }
+      body.pointer-locked #hud-panel {
+        opacity: 0.72;
+      }
+
+      .hud-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 8px;
+      }
+
+      .fps-block {
+        display: flex;
+        align-items: baseline;
+        gap: 6px;
+      }
+
+      .status-dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: var(--emerald);
+        box-shadow: 0 0 8px var(--emerald);
+        align-self: center;
+      }
+      .status-dot.warn {
+        background: var(--amber);
+        box-shadow: 0 0 8px var(--amber);
+      }
+      .status-dot.bad {
+        background: var(--danger);
+        box-shadow: 0 0 8px var(--danger);
+      }
+
+      #hud-fps {
+        font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+        font-size: 22px;
+        font-weight: 700;
+        line-height: 1;
+        font-variant-numeric: tabular-nums;
+        letter-spacing: -0.02em;
+      }
+
+      .fps-unit {
+        font-size: 11px;
+        color: var(--text-secondary);
+        font-weight: 600;
+      }
+
+      #hud-frametime {
+        font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+        font-size: 11.5px;
+        color: var(--text-secondary);
+        font-variant-numeric: tabular-nums;
+      }
+
+      .badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        padding: 2px 7px;
+        border-radius: 999px;
+        font-size: 10.5px;
+        font-weight: 600;
+        letter-spacing: 0.03em;
+        background: var(--accent-dim);
+        color: var(--accent);
+        border: 1px solid rgba(56, 189, 248, 0.3);
+      }
+
+      #frame-graph {
+        display: block;
+        width: 100%;
+        height: 36px;
+        border-radius: var(--radius-sm);
+        background: rgba(2, 6, 14, 0.55);
+        border: 1px solid rgba(148, 163, 184, 0.1);
+        margin-bottom: 10px;
+      }
+
+      .metrics-grid {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 6px 10px;
+      }
+
+      .metric {
+        display: flex;
+        flex-direction: column;
+        gap: 1px;
+      }
+      .metric-label {
+        font-size: 10px;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+        color: var(--text-muted);
+      }
+      .metric-val {
+        font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+        font-size: 12px;
+        color: var(--text-primary);
+        font-variant-numeric: tabular-nums;
+      }
+      .metric-wide {
+        grid-column: 1 / -1;
+      }
+      .metric-wide .metric-val {
+        white-space: pre-line;
+      }
+
+      /* Right Collapsible Debug Console */
+      #controls-shell {
+        position: fixed;
+        top: 14px;
+        right: 14px;
+        width: 308px;
+        max-height: calc(100vh - 70px);
+        display: flex;
+        flex-direction: column;
+        background: var(--bg-glass);
+        border: 1px solid var(--border-subtle);
+        border-radius: var(--radius-lg);
+        backdrop-filter: blur(12px);
+        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+        overflow: hidden;
+        transition:
+          opacity 180ms ease,
+          transform 180ms ease;
+      }
+      body.pointer-locked #controls-shell {
+        opacity: 0.28;
+        pointer-events: none;
+      }
+
+      .panel-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 10px 12px;
+        border-bottom: 1px solid var(--border-subtle);
+        background: rgba(255, 255, 255, 0.02);
+      }
+      #controls-shell.collapsed .panel-header {
+        border-bottom: none;
+      }
+
+      .panel-title {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+      .panel-title h2 {
+        margin: 0;
+        font-size: 12.5px;
+        font-weight: 650;
+        letter-spacing: 0.02em;
+        color: var(--text-primary);
+      }
+
+      .lock-pill {
+        font-size: 10px;
+        padding: 2px 6px;
+        border-radius: 999px;
+        color: var(--text-secondary);
+        background: rgba(148, 163, 184, 0.12);
+        border: 1px solid rgba(148, 163, 184, 0.18);
+      }
+      body.pointer-locked .lock-pill {
+        color: var(--emerald);
+        background: rgba(52, 211, 153, 0.14);
+        border-color: rgba(52, 211, 153, 0.35);
+      }
+
+      .icon-btn {
+        background: transparent;
+        border: 1px solid var(--border-subtle);
+        color: var(--text-secondary);
+        border-radius: var(--radius-sm);
+        padding: 3px 7px;
+        font-size: 11px;
+        cursor: pointer;
+        transition:
+          background 120ms ease,
+          color 120ms ease;
+      }
+      .icon-btn:hover {
+        background: var(--bg-btn-hover);
+        color: var(--text-primary);
+      }
+
+      #controls-body {
+        padding: 10px 12px 12px;
+        overflow-y: auto;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+      #controls-shell.collapsed #controls-body {
+        display: none;
+      }
+      #controls-body::-webkit-scrollbar {
+        width: 5px;
+      }
+      #controls-body::-webkit-scrollbar-thumb {
+        background: rgba(148, 163, 184, 0.22);
+        border-radius: 999px;
+      }
+
+      .section {
+        padding: 9px 10px;
+        border-radius: var(--radius-md);
+        background: var(--bg-card);
+        border: 1px solid rgba(148, 163, 184, 0.1);
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+
+      .section-title {
+        font-size: 10.5px;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.08em;
+        color: var(--text-secondary);
+      }
+
+      /* Segmented Control */
+      .segmented {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 4px;
+        margin: 0;
+        padding: 3px;
+        border-radius: var(--radius-md);
+        background: rgba(2, 6, 14, 0.52);
+        border: 1px solid rgba(148, 163, 184, 0.12);
+      }
+      .seg-btn {
+        border: none;
+        background: transparent;
+        color: var(--text-secondary);
+        padding: 5px 8px;
+        border-radius: 5px;
+        font-size: 11.5px;
+        font-weight: 550;
+        cursor: pointer;
+        transition:
+          background 140ms ease,
+          color 140ms ease;
+      }
+      .seg-btn:hover {
+        color: var(--text-primary);
+      }
+      .seg-btn.active {
+        background: var(--accent-dim);
+        color: var(--accent);
+        box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.35);
+      }
+
+      /* Slider Row */
+      .slider-row {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+      .slider-meta {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        font-size: 11.5px;
+        color: var(--text-secondary);
+      }
+      .slider-val {
+        font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+        font-size: 11.5px;
+        color: var(--text-primary);
+        font-variant-numeric: tabular-nums;
+      }
+
+      .toggle-row select {
+        background: rgba(15, 23, 42, 0.85);
+        color: var(--text-primary);
+        border: 1px solid rgba(148, 163, 184, 0.3);
+        border-radius: 6px;
+        padding: 3px 6px;
+        font-size: 12px;
+      }
+
+      input[type='range'] {
+        -webkit-appearance: none;
+        appearance: none;
+        width: 100%;
+        height: 4px;
+        border-radius: 999px;
+        background: rgba(148, 163, 184, 0.24);
+        outline: none;
+        cursor: pointer;
+      }
+      input[type='range']::-webkit-slider-thumb {
+        -webkit-appearance: none;
+        appearance: none;
+        width: 13px;
+        height: 13px;
+        border-radius: 50%;
+        background: var(--accent);
+        border: 2px solid #0b1120;
+        box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.25);
+        cursor: pointer;
+      }
+      input[type='range']::-moz-range-thumb {
+        width: 13px;
+        height: 13px;
+        border-radius: 50%;
+        background: var(--accent);
+        border: 2px solid #0b1120;
+        cursor: pointer;
+      }
+
+      /* Toggle Switch Row */
+      .toggle-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        font-size: 12px;
+        color: #cbd5e1;
+        cursor: pointer;
+      }
+      .switch {
+        position: relative;
+        width: 34px;
+        height: 18px;
+        flex-shrink: 0;
+      }
+      .switch input {
+        opacity: 0;
+        width: 0;
+        height: 0;
+      }
+      .switch-track {
+        position: absolute;
+        inset: 0;
+        border-radius: 999px;
+        background: rgba(148, 163, 184, 0.24);
+        border: 1px solid rgba(148, 163, 184, 0.22);
+        transition:
+          background 150ms ease,
+          border-color 150ms ease;
+      }
+      .switch-track::after {
+        content: '';
+        position: absolute;
+        left: 2px;
+        top: 2px;
+        width: 12px;
+        height: 12px;
+        border-radius: 50%;
+        background: #e2e8f0;
+        transition: transform 150ms ease;
+      }
+      .switch input:checked + .switch-track {
+        background: rgba(56, 189, 248, 0.35);
+        border-color: rgba(56, 189, 248, 0.65);
+      }
+      .switch input:checked + .switch-track::after {
+        transform: translateX(16px);
+        background: var(--accent);
+      }
+
+      /* Action Buttons */
+      .btn-grid {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 6px;
+      }
+
+      .action-btn {
+        background: var(--bg-btn);
+        color: var(--text-primary);
+        border: 1px solid var(--border-subtle);
+        border-radius: var(--radius-sm);
+        padding: 6px 8px;
+        font-size: 11.5px;
+        font-weight: 550;
+        cursor: pointer;
+        transition:
+          background 120ms ease,
+          border-color 120ms ease,
+          transform 80ms ease;
+      }
+      .action-btn:hover {
+        background: var(--bg-btn-hover);
+        border-color: var(--border-strong);
+      }
+      .action-btn:active {
+        transform: translateY(1px);
+      }
+      .action-btn.primary {
+        background: var(--amber-dim);
+        color: #fde68a;
+        border-color: rgba(245, 158, 11, 0.36);
+      }
+      .action-btn.primary:hover {
+        background: rgba(245, 158, 11, 0.26);
+        border-color: rgba(245, 158, 11, 0.55);
+      }
+      .action-btn.danger {
+        color: #fecaca;
+        border-color: rgba(248, 113, 113, 0.28);
+      }
+      .action-btn.danger:hover {
+        background: rgba(248, 113, 113, 0.18);
+        border-color: rgba(248, 113, 113, 0.5);
+      }
+
+      /* Bottom Keycap Hint Bar */
+      #hint-bar {
+        position: fixed;
+        bottom: 14px;
+        left: 50%;
+        transform: translateX(-50%);
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding: 6px 14px;
+        background: var(--bg-glass);
+        border: 1px solid var(--border-subtle);
+        border-radius: 999px;
+        font-size: 11.5px;
+        color: var(--text-secondary);
+        backdrop-filter: blur(10px);
+        pointer-events: none;
+        white-space: nowrap;
+        transition: opacity 180ms ease;
+      }
+      body.pointer-locked #hint-bar {
+        opacity: 0.55;
+      }
+      .hint-item {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+      }
+      kbd {
+        font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+        font-size: 10.5px;
+        padding: 1px 5px;
+        border-radius: 4px;
+        background: rgba(148, 163, 184, 0.16);
+        border: 1px solid rgba(148, 163, 184, 0.25);
+        color: var(--text-primary);
+      }
+
+      /* Startup & Shader Precompile Progress Overlay */
+      #loading-overlay {
+        position: fixed;
+        inset: 0;
+        z-index: 50;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: radial-gradient(
+          circle at 50% 40%,
+          rgba(15, 23, 42, 0.92),
+          rgba(7, 10, 16, 0.98)
+        );
+        backdrop-filter: blur(14px);
+        opacity: 1;
+        transition: opacity 260ms ease;
+      }
+      #loading-overlay.hidden {
+        opacity: 0;
+        pointer-events: none;
+      }
+
+      .loading-card {
+        width: min(440px, calc(100vw - 32px));
+        padding: 22px 24px 20px;
+        border-radius: 14px;
+        background: rgba(15, 23, 42, 0.84);
+        border: 1px solid rgba(148, 163, 184, 0.2);
+        box-shadow: 0 24px 64px rgba(0, 0, 0, 0.6);
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+      }
+
+      .loading-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+      }
+      .loading-title {
+        margin: 0;
+        font-size: 15px;
+        font-weight: 700;
+        letter-spacing: 0.01em;
+        color: var(--text-primary);
+      }
+
+      .loading-meta {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 10px;
+      }
+      #loading-stage {
+        font-size: 13px;
+        font-weight: 550;
+        color: #e2e8f0;
+      }
+      #loading-pct {
+        font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+        font-size: 13px;
+        font-weight: 700;
+        color: var(--accent);
+        font-variant-numeric: tabular-nums;
+      }
+
+      .loading-track {
+        width: 100%;
+        height: 7px;
+        border-radius: 999px;
+        background: rgba(148, 163, 184, 0.16);
+        overflow: hidden;
+        border: 1px solid rgba(148, 163, 184, 0.14);
+      }
+      #loading-bar {
+        width: 0%;
+        height: 100%;
+        border-radius: 999px;
+        background: linear-gradient(90deg, #0284c7, #38bdf8, #7dd3fc);
+        box-shadow: 0 0 12px rgba(56, 189, 248, 0.55);
+        transition: width 120ms ease-out;
+      }
+
+      #loading-detail {
+        min-height: 16px;
+        font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+        font-size: 11.5px;
+        color: var(--text-secondary);
+        font-variant-numeric: tabular-nums;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="app">
+      <canvas id="viewport"></canvas>
+
+      <div id="crosshair" aria-hidden="true">
+        <span class="ch-top"></span>
+        <span class="ch-bottom"></span>
+        <span class="ch-left"></span>
+        <span class="ch-right"></span>
+        <span class="ch-dot"></span>
+      </div>
+
+      <!-- Left Telemetry Panel -->
+      <aside id="hud-panel">
+        <div class="hud-header">
+          <div class="fps-block">
+            <span id="hud-status-dot" class="status-dot"></span>
+            <span id="hud-fps">--</span>
+            <span class="fps-unit">FPS</span>
+            <span id="hud-frametime">(-- ms)</span>
+          </div>
+          <span class="badge">WebGPU</span>
+        </div>
+        <canvas id="frame-graph" width="248" height="36"></canvas>
+        <div class="metrics-grid">
+          <div class="metric">
+            <span class="metric-label">Vertex AO</span>
+            <span id="m-ao" class="metric-val">on</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Rendered chunks</span>
+            <span id="m-chunks" class="metric-val">32³ · 0</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Merged quads</span>
+            <span id="m-quads" class="metric-val">0</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Active bricks (8³)</span>
+            <span id="m-bricks" class="metric-val">0</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Dynamic bodies / debris</span>
+            <span id="m-dyn" class="metric-val">0 / 0</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">CPU / GPU memory</span>
+            <span id="m-mem" class="metric-val">0 / 0 MiB</span>
+          </div>
+          <div class="metric metric-wide">
+            <span class="metric-label">GPU passes (ms)</span>
+            <span id="m-gpu" class="metric-val">--</span>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Right Collapsible Debug Console -->
+      <section id="controls-shell">
+        <div class="panel-header">
+          <div class="panel-title">
+            <h2>Voxel Engine Console</h2>
+            <span id="lock-pill" class="lock-pill">Unlocked</span>
+          </div>
+          <button id="btn-collapse" class="icon-btn" type="button" title="Collapse panel (H)">
+            Collapse (H)
+          </button>
+        </div>
+
+        <div id="controls-body">
+          <!-- Lighting & Rendering -->
+          <div class="section">
+            <div class="section-title">Global Illumination &amp; Rendering</div>
+            <div class="slider-row">
+              <div class="slider-meta">
+                <label for="rng-time">Time of day</label>
+                <span id="val-time" class="slider-val">08:55</span>
+              </div>
+              <input id="rng-time" type="range" min="0" max="1435" step="5" value="535" />
+            </div>
+
+            <div class="slider-row">
+              <div class="slider-meta">
+                <label for="rng-gi-smooth">GI denoise smoothing</label>
+                <span id="val-gi-smooth" class="slider-val">50% (Balanced)</span>
+              </div>
+              <input id="rng-gi-smooth" type="range" min="0" max="100" value="50" />
+            </div>
+
+            <label class="toggle-row">
+              <span>Auto exposure</span>
+              <span class="switch">
+                <input id="chk-auto-exposure" type="checkbox" checked />
+                <span class="switch-track"></span>
+              </span>
+            </label>
+
+            <label class="toggle-row">
+              <span>Vertex ambient occlusion (AO)</span>
+              <span class="switch">
+                <input id="chk-ao" type="checkbox" checked />
+                <span class="switch-track"></span>
+              </span>
+            </label>
+
+            <label class="toggle-row">
+              <span>Reflection debug view</span>
+              <select id="sel-reflection-debug">
+                <option value="off">Off</option>
+                <option value="reflection">Reflection only</option>
+                <option value="reflectionWeight">Reflection weight</option>
+                <option value="roughness">Roughness</option>
+              </select>
+            </label>
+
+            <label class="toggle-row">
+              <span>3D world probe visualization</span>
+              <span class="switch">
+                <input id="chk-probes" type="checkbox" />
+                <span class="switch-track"></span>
+              </span>
+            </label>
+
+            <label class="toggle-row">
+              <span>Foreground depth-cleared block + frame SFX</span>
+              <span class="switch">
+                <input id="chk-fg" type="checkbox" checked />
+                <span class="switch-track"></span>
+              </span>
+            </label>
+          </div>
+
+          <!-- Chunk Size & Teleports -->
+          <div class="section">
+            <div class="section-title">Chunk Size &amp; Teleports</div>
+            <fieldset class="segmented" aria-label="Render chunk size">
+              <button id="chunk-32" class="seg-btn active" type="button">32³ chunks (3.2m)</button>
+              <button id="chunk-16" class="seg-btn" type="button">16³ chunks (1.6m)</button>
+            </fieldset>
+            <div class="btn-grid">
+              <button id="btn-tp-dark" class="action-btn" type="button">Teleport: pitch-dark room</button>
+              <button id="btn-tp-plaza" class="action-btn" type="button">Teleport: pillar pavilion</button>
+              <button id="btn-tp-materials" class="action-btn" type="button">Teleport: material showcase</button>
+              <button id="btn-tp-gallery" class="action-btn" type="button">Teleport: glazed gallery</button>
+            </div>
+          </div>
+
+          <!-- Destruction & Importer Demos -->
+          <div class="section">
+            <div class="section-title">Destruction &amp; Asset Pipeline Demos</div>
+            <div class="btn-grid">
+              <button id="btn-punch-sun" class="action-btn primary" type="button">
+                Demo: breach a wall to let light in
+              </button>
+              <button id="btn-collapse-roof" class="action-btn primary" type="button">
+                Demo: break a pillar to collapse the roof
+              </button>
+              <button id="btn-spawn-vox" class="action-btn" type="button">Spawn .vox crate</button>
+              <button id="btn-spawn-glb" class="action-btn" type="button">Import .glb solid</button>
+            </div>
+          </div>
+
+          <!-- Movement & Scene Reset -->
+          <div class="section">
+            <div class="section-title">Control Mode &amp; Scene</div>
+            <div class="btn-grid">
+              <button id="btn-walk-toggle" class="action-btn" type="button">Free fly (G)</button>
+              <button id="btn-reset-scene" class="action-btn danger" type="button">Reset scene</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <div id="hint-bar">
+        <span class="hint-item"><kbd>Click</kbd> Lock view</span>
+        <span class="hint-item"><kbd>WASD</kbd> Move</span>
+        <span class="hint-item"><kbd>LMB</kbd> 0.25m hole</span>
+        <span class="hint-item"><kbd>RMB</kbd> 0.75m blast</span>
+        <span class="hint-item"><kbd>G</kbd> Fly / walk</span>
+        <span class="hint-item"><kbd>H</kbd> Panel</span>
+        <span class="hint-item"><kbd>ESC</kbd> Unlock</span>
+      </div>
+
+      <div id="loading-overlay" role="status" aria-live="polite">
+        <div class="loading-card">
+          <div class="loading-header">
+            <h1 class="loading-title">Potato Engine Sandbox</h1>
+            <span class="badge">WebGPU</span>
+          </div>
+          <div class="loading-meta">
+            <span id="loading-stage">Preparing the runtime...</span>
+            <span id="loading-pct">0%</span>
+          </div>
+          <div class="loading-track">
+            <div id="loading-bar"></div>
+          </div>
+          <div id="loading-detail">Checking hardware capabilities and loading core modules</div>
+        </div>
+      </div>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

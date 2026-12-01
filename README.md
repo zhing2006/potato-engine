@@ -28,20 +28,25 @@ Originally built for [Call of Potato](https://github.com/zhing2006/call-of-potat
 
 ```mermaid
 flowchart TB
+  Sandbox["@potato-engine/sandbox<br/>Interactive WebGPU Sandbox"]
   Renderer["@potato-engine/renderer<br/>WebGPU · TSL · Lumen GI + Reflections · Sky · Worker Meshing"]
   Tools["@potato-engine/tools<br/>CLI .glb Solid Voxelizer -> .vmap"]
   Core["@potato-engine/core<br/>Headless 60Hz Sim · Sparse Bricks · DDA · Rapier3D SIMD"]
 
+  Sandbox --> Renderer
+  Sandbox --> Core
   Renderer --> Core
   Tools --> Core
 ```
 
 ```text
 potato-engine/
-├── core/        # @potato-engine/core: headless voxel storage, CSG, .vox/.glb importers, DDA, Rapier3D physics
-├── renderer/    # @potato-engine/renderer: WebGPU guard, Worker greedy meshing, Lumen GI + SVGF, sky, foreground pass, 3D audio
-├── tools/       # @potato-engine/tools: offline .glb -> .vmap binary voxel baker CLI (potato-voxelize)
-└── patches/     # pnpm patches for @takram/three-atmosphere & @takram/three-geospatial (Three.js r187 WebGPU)
+├── core/              # @potato-engine/core: headless voxel storage, CSG, .vox/.glb importers, DDA, Rapier3D physics
+├── renderer/          # @potato-engine/renderer: WebGPU guard, Worker greedy meshing, Lumen GI + SVGF, sky, foreground pass, 3D audio
+├── tools/             # @potato-engine/tools: offline .glb -> .vmap binary voxel baker CLI (potato-voxelize)
+├── examples/
+│   └── sandbox/       # @potato-engine/sandbox: interactive WebGPU sandbox for verifying and benchmarking the engine
+└── patches/           # pnpm patches for @takram/three-atmosphere & @takram/three-geospatial (Three.js r187 WebGPU)
 ```
 
 ---
@@ -61,6 +66,12 @@ potato-engine/
 # Install workspace dependencies
 pnpm install
 
+# Launch the interactive WebGPU sandbox at http://localhost:5173
+pnpm dev
+
+# Production bundle of the sandbox
+pnpm build
+
 # Run parallel Vitest unit & physics suite across all packages
 pnpm test
 
@@ -70,6 +81,19 @@ pnpm typecheck
 # Run Biome formatting & static analysis check
 pnpm check
 ```
+
+> _Note: Scripts never install dependencies on their own. When the engine is checked out as a submodule of a game, install, test and check from the game's root; `pnpm dev` and `pnpm build` also work from here._
+
+### Sandbox Controls
+
+| Input / Action            | Description                                                                                     |
+| :------------------------ | :---------------------------------------------------------------------------------------------- |
+| **Click Canvas** / `ESC`  | Lock / unlock mouse pointer for free-look                                                       |
+| `W` `A` `S` `D` + `Shift` | Move camera (`Space` up / `C` down in fly mode; `Space` jump in walk mode)                      |
+| **Left Mouse Button**     | Carve a precise `0.25m` hole (test sunlight shafts & multi-bounce GI in dark rooms)             |
+| **Right Mouse Button**    | Trigger a `0.75m` demolition blast (sever load-bearing pillars & shatter fallen slabs)          |
+| `G`                       | Toggle between **Free-Fly** and **Swept-AABB Walk** mode (auto-steps over `≤ 0.32m` rubble)     |
+| **Top-Right Debug Panel** | One-click GI breach & roof collapse demos, `32³` / `16³` chunk toggle, `.vox` & `.glb` spawners |
 
 ---
 

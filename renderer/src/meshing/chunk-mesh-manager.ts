@@ -11,16 +11,21 @@ import {
 import {
   BufferAttribute,
   BufferGeometry,
+  type Frustum,
   Group,
   type Material,
   Mesh,
   Quaternion,
+  Sphere,
   Vector3,
 } from 'three/webgpu';
+import { SKIP_MESH_GBUFFER_SCAN_FLAG } from '../gi/lumen-mesh-scene.ts';
 import type { MeshWorkerRequest, MeshWorkerResponse } from './mesh-worker.ts';
 
 export interface ChunkMeshManagerOptions {
   material: Material;
+  /** Optional static-world-space G-Buffer material (skips per-object VelocityNode updates on static chunks). */
+  staticMaterial?: Material;
   /** Material for the see-through (glass) surface of each chunk; those meshes go under `transmissiveRoot`. */
   transmissiveMaterial: Material;
   registry: MaterialRegistry;
@@ -62,12 +67,15 @@ export class ChunkMeshManager {
   readonly transmissiveRoot = new Group();
 
   private readonly material: Material;
+  private readonly staticMaterial: Material;
   private readonly transmissiveMaterial: Material;
   private readonly registry: MaterialRegistry;
   private materialUvLut: Float32Array;
+  private materialUvLutVersion = 1;
   private enableVertexAO: boolean;
 
   private readonly workers: Worker[] = [];
+  private readonly workerLutVersions: number[] = [];
   private readonly pendingJobs = new Map<number, PendingJob>();
   private nextJobId = 1;
   private rrWorkerIdx = 0;
@@ -84,13 +92,16 @@ export class ChunkMeshManager {
 
   constructor(options: ChunkMeshManagerOptions) {
     this.material = options.material;
+    this.staticMaterial = options.staticMaterial ?? options.material;
     this.transmissiveMaterial = options.transmissiveMaterial;
     this.registry = options.registry;
     this.materialUvLut = buildMaterialUvLut(this.registry);
     this.enableVertexAO = options.enableVertexAO ?? true;
 
     this.rootGroup.name = 'VoxelWorldRoot';
+    this.rootGroup.userData[SKIP_MESH_GBUFFER_SCAN_FLAG] = true;
     this.staticGroup.name = 'StaticVoxelChunks';
+    this.staticGroup.matrixAutoUpdate = false;
     this.dynamicGroup.name = 'DynamicVoxelBodies';
     this.transmissiveRoot.name = 'SeeThroughVoxelSurfaces';
     this.rootGroup.add(this.staticGroup, this.dynamicGroup);
@@ -114,6 +125,7 @@ export class ChunkMeshManager {
             pending.resolve(ev.data.buffers);
           };
           this.workers.push(worker);
+          this.workerLutVersions.push(0);
         }
       } catch {
         // Fallback to synchronous greedy meshing if Worker construction is unavailable
@@ -138,6 +150,29 @@ export class ChunkMeshManager {
     return false;
   }
 
+  /** True when at least one see-through (glass) mesh intersects `frustum`. */
+  hasVisibleTransmissiveMeshes(frustum: Frustum): boolean {
+    for (const mesh of this.staticChunkGlassMeshes.values()) {
+      if (!mesh.visible) continue;
+      const sphere = mesh.geometry.boundingSphere;
+      if (!sphere || frustum.intersectsSphere(sphere)) return true;
+    }
+    for (const record of this.dynamicBodyGroups.values()) {
+      const children = record.glassGroup.children;
+      if (children.length === 0 || !record.glassGroup.visible) continue;
+      record.glassGroup.updateMatrixWorld();
+      for (let i = 0; i < children.length; i++) {
+        const mesh = children[i] as Mesh;
+        if (!mesh.visible) continue;
+        const sphere = mesh.geometry.boundingSphere;
+        if (!sphere) return true;
+        _glassSphere.copy(sphere).applyMatrix4(record.glassGroup.matrixWorld);
+        if (frustum.intersectsSphere(_glassSphere)) return true;
+      }
+    }
+    return false;
+  }
+
   get vertexAOEnabled(): boolean {
     return this.enableVertexAO;
   }
@@ -153,6 +188,7 @@ export class ChunkMeshManager {
 
   refreshMaterialRegistry(): void {
     this.materialUvLut = buildMaterialUvLut(this.registry);
+    this.materialUvLutVersion++;
   }
 
   /** Consumes dirty static chunks from `volume` and dispatches Greedy Meshing jobs to Worker pool. */
@@ -182,7 +218,6 @@ export class ChunkMeshManager {
         uvOriginVoxelY: volume.uvOriginVoxel[1],
         uvOriginVoxelZ: volume.uvOriginVoxel[2],
         enableVertexAO: this.enableVertexAO,
-        materialUvLut: new Float32Array(this.materialUvLut),
       }).then((buffers) => {
         if (this.staticChunkRevision.get(cIdx) !== rev) return;
         this.installStaticChunkMesh(cIdx, buffers);
@@ -237,7 +272,6 @@ export class ChunkMeshManager {
             uvOriginVoxelY: volume.uvOriginVoxel[1],
             uvOriginVoxelZ: volume.uvOriginVoxel[2],
             enableVertexAO: this.enableVertexAO,
-            materialUvLut: new Float32Array(this.materialUvLut),
           }).then((buffers) => {
             if (this.staticChunkRevision.get(cIdx) === rev) {
               this.installStaticChunkMesh(cIdx, buffers);
@@ -410,7 +444,6 @@ export class ChunkMeshManager {
           uvOriginVoxelY: vol.uvOriginVoxel[1],
           uvOriginVoxelZ: vol.uvOriginVoxel[2],
           enableVertexAO: this.enableVertexAO,
-          materialUvLut: new Float32Array(this.materialUvLut),
         }),
       );
     }
@@ -484,17 +517,33 @@ export class ChunkMeshManager {
 
   private runMeshJob(input: MeshWorkerRequest['input']): Promise<ChunkMeshBuffers> {
     if (this.workers.length === 0) {
-      return Promise.resolve(greedyMeshPaddedChunk(input));
+      return Promise.resolve(
+        greedyMeshPaddedChunk({
+          ...input,
+          materialUvLut: input.materialUvLut ?? this.materialUvLut,
+        }),
+      );
     }
 
     const jobId = this.nextJobId++;
-    const worker = this.workers[this.rrWorkerIdx % this.workers.length];
+    const workerSlot = this.rrWorkerIdx % this.workers.length;
+    const worker = this.workers[workerSlot];
     this.rrWorkerIdx++;
+
+    let transferList: Transferable[];
+    if (this.workerLutVersions[workerSlot] !== this.materialUvLutVersion) {
+      const lutCopy = new Float32Array(this.materialUvLut);
+      input.materialUvLut = lutCopy;
+      this.workerLutVersions[workerSlot] = this.materialUvLutVersion;
+      transferList = [input.paddedVoxels.buffer, lutCopy.buffer];
+    } else {
+      transferList = [input.paddedVoxels.buffer];
+    }
 
     return new Promise<ChunkMeshBuffers>((resolve) => {
       this.pendingJobs.set(jobId, { resolve });
       const msg: MeshWorkerRequest = { jobId, input };
-      worker.postMessage(msg, [input.paddedVoxels.buffer, input.materialUvLut.buffer]);
+      worker.postMessage(msg, transferList);
     });
   }
 
@@ -530,8 +579,9 @@ export class ChunkMeshManager {
       cIdx,
       buffers.quadCount > 0 ? buffers : null,
       (surface) => {
-        const mesh = new Mesh(this.buildBufferGeometry(surface), this.material);
+        const mesh = new Mesh(this.buildBufferGeometry(surface), this.staticMaterial);
         mesh.frustumCulled = true;
+        mesh.matrixAutoUpdate = false;
         return mesh;
       },
     );
@@ -540,7 +590,11 @@ export class ChunkMeshManager {
       this.transmissiveRoot,
       cIdx,
       buffers.transmissive,
-      (surface) => this.createGlassMesh(surface),
+      (surface) => {
+        const mesh = this.createGlassMesh(surface);
+        mesh.matrixAutoUpdate = false;
+        return mesh;
+      },
     );
   }
 
@@ -588,4 +642,5 @@ export class ChunkMeshManager {
 
 const _q0 = new Quaternion();
 const _q1 = new Quaternion();
+const _glassSphere = new Sphere();
 void Vector3;

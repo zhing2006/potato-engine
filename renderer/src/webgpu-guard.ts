@@ -1,7 +1,7 @@
 import { WebGPURenderer, type WebGPURendererParameters } from 'three/webgpu';
 
 export type WebGPUSupportResult =
-  | { supported: true; adapterInfo?: GPUAdapterInfo }
+  | { supported: true; adapterInfo?: GPUAdapterInfo; maxSampledTextures?: number }
   | { supported: false; reason: string };
 
 /**
@@ -36,7 +36,11 @@ export async function checkWebGPUSupport(): Promise<WebGPUSupportResult> {
           'No usable WebGPU hardware adapter was found. Make sure the graphics driver works and hardware acceleration is enabled in the browser.',
       };
     }
-    return { supported: true, adapterInfo: adapter.info };
+    return {
+      supported: true,
+      adapterInfo: adapter.info,
+      maxSampledTextures: adapter.limits.maxSampledTexturesPerShaderStage,
+    };
   } catch (err) {
     return {
       supported: false,
@@ -87,8 +91,20 @@ export async function createStrictWebGPURenderer(
     throw new Error(check.reason);
   }
 
+  const requiredLimits: Record<string, number> = {
+    ...(options.requiredLimits as Record<string, number> | undefined),
+  };
+  if (
+    check.maxSampledTextures !== undefined &&
+    check.maxSampledTextures > 16 &&
+    requiredLimits.maxSampledTexturesPerShaderStage === undefined
+  ) {
+    requiredLimits.maxSampledTexturesPerShaderStage = Math.min(check.maxSampledTextures, 32);
+  }
+
   const renderer = new WebGPURenderer({
     ...options,
+    requiredLimits,
     forceWebGL: false,
     getFallback: null,
     powerPreference: 'high-performance',

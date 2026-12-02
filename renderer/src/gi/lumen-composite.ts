@@ -48,6 +48,7 @@ import {
 } from '../sky/auto-exposure.ts';
 import { ACES_FIT } from '../sky/tone-curve.ts';
 import { LOCAL_LIGHT_SHADOW_STEPS } from './lumen-local-lights.ts';
+import { nearMeshIvec2 } from './lumen-mesh-ao-passes.ts';
 import { sampleMeshSunShadow } from './lumen-mesh-shadow.ts';
 import { createGpuRayHelpers } from './lumen-ray-trace.ts';
 import {
@@ -117,15 +118,18 @@ export function createCompositeQuad(
     ).toVar();
 
     const albedoSample = textureLoad(gAlbedoTex, pix).toVar();
-    const normalSample = textureLoad(gNormalTex, pix).toVar();
-    const relPosSample = textureLoad(gWorldRelTex, pix).toVar();
-    const metallicSample = textureLoad(gVelocityTex, pix).z.toVar();
+    const normalSample = vec4(0.0).toVar();
+    const relPosSample = vec4(0.0).toVar();
+    const metallicSample = float(0.0).toVar();
     // Where the reflection pass traced for this surface: the pixel itself, or the neighbour a healed crack
     // borrowed its surface from
     const surfaceReflCoord = pix.toVar();
     const isSurface = uint(0).toVar();
     If(albedoSample.w.greaterThanEqual(0.05), () => {
       isSurface.assign(uint(1));
+      normalSample.assign(textureLoad(gNormalTex, pix));
+      relPosSample.assign(textureLoad(gWorldRelTex, pix));
+      metallicSample.assign(textureLoad(gVelocityTex, pix).z);
     });
 
     const outColor = vec3(0.0).toVar();
@@ -138,20 +142,36 @@ export function createCompositeQuad(
       const cU = ivec2(pix.x, clamp(pixYF.sub(1.0), float(0.0), maxPixYF).toInt());
       const cD = ivec2(pix.x, clamp(pixYF.add(1.0), float(0.0), maxPixYF).toInt());
 
+      // Short-circuit sky neighbor fetches: pure sky pixels only read 2 texels (cL and cU) instead of 4
       const aL = textureLoad(gAlbedoTex, cL);
-      const aR = textureLoad(gAlbedoTex, cR);
-      const aU = textureLoad(gAlbedoTex, cU);
-      const aD = textureLoad(gAlbedoTex, cD);
+      const aR = vec4(0.0).toVar();
+      const hasOppositeSolid = uint(0).toVar();
+      If(aL.w.greaterThanEqual(0.05), () => {
+        aR.assign(textureLoad(gAlbedoTex, cR));
+        If(aR.w.greaterThanEqual(0.05), () => {
+          hasOppositeSolid.assign(uint(1));
+        });
+      });
 
-      const hasOppositeSolid = aL.w
-        .greaterThanEqual(0.05)
-        .and(aR.w.greaterThanEqual(0.05))
-        .or(aU.w.greaterThanEqual(0.05).and(aD.w.greaterThanEqual(0.05)));
+      const aU = vec4(0.0).toVar();
+      const aD = vec4(0.0).toVar();
+      If(hasOppositeSolid.equal(uint(0)), () => {
+        aU.assign(textureLoad(gAlbedoTex, cU));
+        If(aU.w.greaterThanEqual(0.05), () => {
+          aD.assign(textureLoad(gAlbedoTex, cD));
+          If(aD.w.greaterThanEqual(0.05), () => {
+            hasOppositeSolid.assign(uint(1));
+          });
+        });
+      }).Else(() => {
+        aU.assign(textureLoad(gAlbedoTex, cU));
+        aD.assign(textureLoad(gAlbedoTex, cD));
+      });
 
       // Require opposite cardinal neighbors to both be geometry so ordinary diagonal sky silhouettes
       // (adjacent L+D / R+U pairs) skip DDA entirely, while horizontal, vertical, and diagonal 1-pixel
       // T-junction cracks are verified against the voxel volume and borrow only matching-surface neighbors.
-      If(hasOppositeSolid, () => {
+      If(hasOppositeSolid.equal(uint(1)), () => {
         const crackHit = traceRay(ctx.uCameraPos, viewDir, float(180.0), 180);
         If(crackHit.hitMat.notEqual(uint(0)), () => {
           const hitRel = viewDir.mul(crackHit.hitDist);
@@ -178,6 +198,9 @@ export function createCompositeQuad(
               });
             });
           };
+          If(aL.w.lessThan(0.05), () => {
+            aR.assign(textureLoad(gAlbedoTex, cR));
+          });
           tryNeighbor(cL, aL);
           tryNeighbor(cR, aR);
           tryNeighbor(cU, aU);
@@ -210,12 +233,15 @@ export function createCompositeQuad(
     const debugWeight = vec3(0.0).toVar();
     const debugRoughness = float(0.0).toVar();
 
-    const glassSample = textureLoad(glassTex, pix);
+    const glassSample = vec4(0.0).toVar();
     const opaqueDist = select(isSurface.equal(uint(1)), length(relPosSample.xyz), float(1e9));
-    const underGlass = glassSample.w
-      .greaterThan(0.0)
-      .and(glassSample.w.lessThan(opaqueDist.sub(0.004)))
-      .toVar();
+    const underGlass = uint(0).toVar();
+    If(ctx.uHasGlass.greaterThan(0.5), () => {
+      glassSample.assign(textureLoad(glassTex, pix));
+      If(glassSample.w.greaterThan(0.0).and(glassSample.w.lessThan(opaqueDist.sub(0.004))), () => {
+        underGlass.assign(uint(1));
+      });
+    });
 
     If(isSurface.equal(uint(1)), () => {
       const albedo = albedoSample.xyz;
@@ -271,19 +297,20 @@ export function createCompositeQuad(
         const fullC = ivec2(giC.x.mul(int(2)), giC.y.mul(int(2)));
         const sAlb = textureLoad(gAlbedoTex, fullC);
         If(sAlb.w.greaterThan(0.05), () => {
-          const sRel = textureLoad(gWorldRelTex, fullC).xyz;
           const sNorm = normalize(textureLoad(gNormalTex, fullC).xyz.mul(2.0).sub(1.0));
-          const sGi = textureLoad(denoisedGiTex, giC).xyz;
-
-          const planeErr = abs(dot(worldNormal, sRel.sub(relPosSample.xyz)));
-          const wPlane = float(1.0).div(float(1.0).add(planeErr.mul(planeErr).mul(300.0)));
-          const wNorm = pow16(max(float(0.0), dot(worldNormal, sNorm)));
-          const w = max(biW, float(0.02)).mul(wPlane).mul(wNorm);
-          sumGi.addAssign(sGi.mul(w));
-          sumSky.addAssign(textureLoad(denoisedGi.sky, giC).mul(w));
-          sumSceneDir.addAssign(textureLoad(denoisedGi.sceneDir, giC).xyz.mul(w));
-          sumSkyDir.addAssign(textureLoad(denoisedGi.skyDir, giC).xyz.mul(w));
-          sumWeight.addAssign(w);
+          const nDot = dot(worldNormal, sNorm);
+          If(nDot.greaterThan(0.1), () => {
+            const sRel = textureLoad(gWorldRelTex, fullC).xyz;
+            const planeErr = abs(dot(worldNormal, sRel.sub(relPosSample.xyz)));
+            const wPlane = float(1.0).div(float(1.0).add(planeErr.mul(planeErr).mul(300.0)));
+            const wNorm = pow16(nDot);
+            const w = max(biW, float(0.02)).mul(wPlane).mul(wNorm);
+            sumGi.addAssign(textureLoad(denoisedGiTex, giC).xyz.mul(w));
+            sumSky.addAssign(textureLoad(denoisedGi.sky, giC).mul(w));
+            sumSceneDir.addAssign(textureLoad(denoisedGi.sceneDir, giC).xyz.mul(w));
+            sumSkyDir.addAssign(textureLoad(denoisedGi.skyDir, giC).xyz.mul(w));
+            sumWeight.addAssign(w);
+          });
         });
       };
 
@@ -375,11 +402,12 @@ export function createCompositeQuad(
       // Voxels occlude through the baked vertex AO, meshes through the mesh occlusion passes. The multi-bounce
       // lift takes the occluder to be as light as the surface it shades, which holds in a crease of one
       // material but not for a mesh on a wall, so the occlusion of meshes is applied as it is.
-      const meshAo = select(
-        ctx.uMeshAoEnabled.greaterThan(0.5),
-        textureLoad(ctx.meshAoTex, surfaceReflCoord).x,
-        float(1.0),
-      );
+      const meshAo = float(1.0).toVar();
+      If(ctx.uMeshAoEnabled.greaterThan(0.5), () => {
+        If(nearMeshIvec2(ctx.meshAoMaskTex, surfaceReflCoord), () => {
+          meshAo.assign(textureLoad(ctx.meshAoTex, surfaceReflCoord).x);
+        });
+      });
       const aoFactor = multiBounceAo(vertAo, albedo).mul(meshAo).toVar();
       const irradiance = indirectIrradiance.mul(aoFactor);
 
@@ -450,7 +478,7 @@ export function createCompositeQuad(
         reflFallback.assign(reflWeight.mul(roughEnvironment));
         // A surface behind glass gets the fallback below instead; so does a healed crack with no matching
         // neighbour, which has no ray (a = 0)
-        If(underGlass.not(), () => {
+        If(underGlass.equal(uint(0)), () => {
           const surfaceRefl = textureLoad(reflectionTex, surfaceReflCoord);
           const tracedReflection = select(
             surfaceRefl.w.greaterThan(0.0),
@@ -464,7 +492,7 @@ export function createCompositeQuad(
     });
 
     // 4. Nearest glass surface in front of what was shaded above
-    If(underGlass, () => {
+    If(underGlass.equal(uint(1)), () => {
       const glassNormal = normalize(glassSample.xyz);
       const cosView = max(dot(glassNormal, viewDir.negate()), float(0.0));
       const fresnel = float(DIELECTRIC_F0).add(

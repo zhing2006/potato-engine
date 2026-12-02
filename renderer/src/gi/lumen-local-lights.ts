@@ -66,7 +66,7 @@ const DEFAULT_SOURCE_RADIUS_METERS = 0.03;
 const POINT_LIGHT_COS_OUTER = -2;
 /**
  * Smallest gap between the cosines of a spot's inner and outer cones. Narrower is taken as a hard edge, which
- * still leaves the inner cone at full brightness: the narrowest outer cone (0.5°) is 3.8e-5 off its axis.
+ * still leaves the inner cone at full brightness: the narrowest outer cone (0.5 deg) is 3.8e-5 off its axis.
  */
 const MIN_CONE_COS_GAP = 1e-6;
 /** Closest a surface counts as being to a light, so the falloff stays finite at the bulb. */
@@ -97,18 +97,6 @@ function isUsable(l: LocalLight): boolean {
   );
 }
 
-/**
- * Writes up to `MAX_LOCAL_LIGHTS` lights into `out` and returns how many it wrote. Lights that cannot shine
- * (no range, no intensity, black, malformed) are skipped. With more lights than fit, the ones whose reach comes
- * nearest the camera are kept. Either way they keep their order in `lights`. `sources`, when given, receives
- * each packed light's index in `lights` and needs room for as many lights as `out`.
- *
- * Layout per light, in vec4s:
- * 0. position (xyz), 1 / range² (w)
- * 1. colour × intensity (rgb), bulb radius (w)
- * 2. spot axis (xyz, zero for a point light), cosine of the outer half-angle (w, -2 for a point light)
- * 3. 1 / (inner cosine - outer cosine) (x, 1 for a point light), casts shadows (y, 1 or 0), range (z), 0 (w)
- */
 export function packLocalLights(
   lights: readonly LocalLight[],
   cameraPos: readonly [number, number, number],
@@ -130,8 +118,6 @@ export function packLocalLights(
           lights[i].rangeMeters,
       );
     };
-    // Which lights are kept depends on the camera, but not the order they are packed in, so a camera moving
-    // among the same lights leaves the buffer as it was
     chosen = usable
       .map((i) => ({ i, gap: reachGap(i) }))
       .sort((a, b) => a.gap - b.gap)
@@ -181,33 +167,20 @@ export function packLocalLights(
   return chosen.length;
 }
 
-/** The lights of one frame as `packLocalLights` wrote them. */
 export interface PackedLocalLights {
   data: Float32Array;
   sources: Int32Array;
   count: number;
 }
 
-/** Floats of a packed light that only place it: position and spot axis. */
 const PLACEMENT_FLOATS: readonly boolean[] = Array.from(
   { length: LOCAL_LIGHT_FLOATS },
   (_, f) => f <= 2 || (f >= 8 && f <= 10),
 );
 
-/** Float of a packed light that holds its range. */
 const RANGE_FLOAT = 14;
-/**
- * Farthest a light moves in one update, as a share of its range, and still counts as the same light moving.
- * A carried light never goes this far between frames; a light that does was put somewhere else, or another
- * light took its index, and either way its light falls on other surfaces.
- */
 const MAX_MOVE_SHARE_OF_RANGE = 0.5;
 
-/**
- * How the lights changed between two frames: `moved` when the same lights only moved or turned (a carried
- * flashlight), `changed` when one came or went, jumped more than half its range, or changed its colour,
- * brightness, reach, cone or shadows. A light is known by its index in the array the host passed.
- */
 export function compareLocalLights(
   prev: PackedLocalLights,
   next: PackedLocalLights,
@@ -236,65 +209,94 @@ export function compareLocalLights(
 }
 
 /**
- * Uniform random number in [0, 1] for picking a light, from a stream (which probe or pixel and which of its
- * rays) and the frame. It must not follow from the noise that aimed the ray: a pick tied to the ray's direction
- * gives each direction its own light, and what the rays bring back is biased.
+ * Computes the exact world-space union AABB `[minX, minY, minZ, maxX, maxY, maxZ]` of the first `count`
+ * packed local lights in `data`, tightening acute spotlights (`cosOuter > 0`) to their true cone reach.
  */
+export function computePackedLocalLightBounds(
+  data: Float32Array,
+  count: number,
+): [number, number, number, number, number, number] {
+  if (count <= 0) return [1e9, 1e9, 1e9, -1e9, -1e9, -1e9];
+  let minX = Infinity;
+  let minY = Infinity;
+  let minZ = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  let maxZ = -Infinity;
+
+  for (let slot = 0; slot < count; slot++) {
+    const o = slot * LOCAL_LIGHT_FLOATS;
+    const px = data[o];
+    const py = data[o + 1];
+    const pz = data[o + 2];
+    const dx = data[o + 8];
+    const dy = data[o + 9];
+    const dz = data[o + 10];
+    const cosOuter = data[o + 11];
+    const r = data[o + RANGE_FLOAT];
+
+    if (cosOuter <= 0) {
+      if (px - r < minX) minX = px - r;
+      if (px + r > maxX) maxX = px + r;
+      if (py - r < minY) minY = py - r;
+      if (py + r > maxY) maxY = py + r;
+      if (pz - r < minZ) minZ = pz - r;
+      if (pz + r > maxZ) maxZ = pz + r;
+    } else {
+      const sinOuter = Math.sqrt(Math.max(0, 1 - cosOuter * cosOuter));
+      const coneReach = (dk: number) => {
+        if (dk >= cosOuter) return 1;
+        return Math.max(0, dk * cosOuter + Math.sqrt(Math.max(0, 1 - dk * dk)) * sinOuter);
+      };
+      const rxNeg = px - r * coneReach(-dx);
+      const rxPos = px + r * coneReach(dx);
+      const ryNeg = py - r * coneReach(-dy);
+      const ryPos = py + r * coneReach(dy);
+      const rzNeg = pz - r * coneReach(-dz);
+      const rzPos = pz + r * coneReach(dz);
+      if (rxNeg < minX) minX = rxNeg;
+      if (rxPos > maxX) maxX = rxPos;
+      if (ryNeg < minY) minY = ryNeg;
+      if (ryPos > maxY) maxY = ryPos;
+      if (rzNeg < minZ) minZ = rzNeg;
+      if (rzPos > maxZ) maxZ = rzPos;
+    }
+  }
+
+  return [minX - 1e-3, minY - 1e-3, minZ - 1e-3, maxX + 1e-3, maxY + 1e-3, maxZ + 1e-3];
+}
+
 export function localLightPickNoise(
   stream: Node<'uint'>,
   frameIndex: Node<'float'>,
 ): Node<'float'> {
-  // A Weyl step keeps neighbouring streams apart before the PCG hash mixes them with the frame
   return hash(stream.mul(uint(0x9e3779b9)).add(frameIndex.toUint()));
 }
 
 type TraceVisibilityRay = ReturnType<typeof createVisibilityTraceHelpers>['traceVisibilityRay'];
 
-/** Where the local lights are worked out. */
 export interface LocalLightSurface {
-  /** The point on the surface: distance, falloff and cone are measured from here. */
   position: Node<'vec3'>;
   normal: Node<'vec3'>;
-  /** Where the shadow rays start: the point lifted off its surface along the normal, as for the Sun's. */
   shadowOrigin: Node<'vec3'>;
 }
 
-/** What one light brings to a point, before its shadow ray. */
 export interface LocalLightSample {
-  /** Where the light is. */
   position: Node<'vec3'>;
-  /** Unit vector from the point toward the light. */
   dir: Node<'vec3'>;
   dist: Node<'float'>;
   nDotL: Node<'float'>;
-  /** Light arriving along `dir` on a surface facing the light, in the units of the Sun's light. */
   light: Node<'vec3'>;
   sourceRadius: Node<'float'>;
   castsShadows: Node<'float'>;
 }
 
-/**
- * A per-channel cap that the caller applies to what a GI ray brings back from a surface, after adding the
- * local lights to the rest: `min(rest + albedo × local, rest + headroom)`.
- */
-export interface LocalLightCap {
-  /** Albedo of the surface, which the local lights' estimate is multiplied by. */
-  albedo: Node<'vec3'>;
-  /** How far the rest of what the ray brings back is below the cap; zero or less where it is already at it. */
-  headroom: Node<'vec3'>;
-}
+export type LocalLightCap =
+  | { albedo: Node<'vec3'>; headroom: Node<'vec3'>; headroomLuma?: undefined }
+  | { albedo: Node<'vec3'>; headroomLuma: Node<'float'>; headroom?: undefined };
 
 const LUMA = vec3(0.2126, 0.7152, 0.0722);
 
-/**
- * Shader helpers for the local lights.
- *
- * Every TSL loop calls its index `i` in the shader, and an index is written there as that bare name. An
- * expression of the caller's that reads its own loop's index would read the helpers' own index once it is
- * written inside their loops, so the helpers copy their inputs into variables before any loop starts. The
- * `body` of `forEachLocalLight` runs inside such a loop: read an enclosing loop's index there through a copy
- * made with `toVar()`.
- */
 export function createLocalLightHelpers(
   ctx: LumenPassContext,
   traceVisibilityRay: TraceVisibilityRay,
@@ -308,41 +310,42 @@ export function createLocalLightHelpers(
     shadowOrigin: surface.shadowOrigin.toVar(),
   });
 
+  /**
+   * Branchless evaluation of one packed local light (`v0..v3` lie in a single 64-byte uniform cache line
+   * shared across the SIMDgroup, avoiding divergent `If` masks and `.toVar()` register pressure in `ScreenGi`).
+   */
   const sampleLight = (index: Node<'int'>, surface: LocalLightSurface): LocalLightSample => {
     const base = index.mul(int(LOCAL_LIGHT_VEC4_COUNT)).toUint();
     const v0 = lights.element(base);
     const v1 = lights.element(base.add(uint(1)));
     const v2 = lights.element(base.add(uint(2)));
     const v3 = lights.element(base.add(uint(3)));
-    const toLight = v0.xyz.sub(surface.position).toVar();
-    const dist2 = max(dot(toLight, toLight), float(1e-8)).toVar();
-    const dist = sqrt(dist2).toVar();
-    const dir = toLight.div(dist).toVar();
-    const nDotL = max(dot(surface.normal, dir), float(0.0)).toVar();
-    // Inverse-square falloff, windowed to reach zero at the range: (1 - (d / range)^4)^2
+
+    const toLight = v0.xyz.sub(surface.position);
+    const dist2 = max(dot(toLight, toLight), float(1e-8));
+    const dist = sqrt(dist2);
+    const dir = toLight.div(dist);
+
     const rangeRatio2 = dist2.mul(v0.w);
-    const window = clamp(float(1.0).sub(rangeRatio2.mul(rangeRatio2)), float(0.0), float(1.0));
+    const window = max(float(1.0).sub(rangeRatio2.mul(rangeRatio2)), float(0.0));
     const falloff = window
       .mul(window)
       .div(max(dist2, float(MIN_LIGHT_DISTANCE_METERS * MIN_LIGHT_DISTANCE_METERS)));
-    const cone = clamp(dot(dir.negate(), v2.xyz).sub(v2.w).mul(v3.x), float(0.0), float(1.0));
-    const light = v1.xyz.mul(falloff.mul(cone.mul(cone))).toVar();
+
+    const cosAngle = dot(dir.negate(), v2.xyz);
+    const cone = clamp(cosAngle.sub(v2.w).mul(v3.x), float(0.0), float(1.0));
+
     return {
       position: v0.xyz,
       dir,
       dist,
-      nDotL,
-      light,
+      nDotL: max(dot(surface.normal, dir), float(0.0)),
+      light: v1.xyz.mul(falloff.mul(cone.mul(cone))),
       sourceRadius: v1.w,
       castsShadows: v3.y,
     };
   };
 
-  /**
-   * Share of the light that gets past the voxels: 0 in shadow, glass tint through glass. The ray runs from the
-   * lifted shadow origin straight to the light, not along the surface point's direction to it, which would
-   * miss a light close by.
-   */
   const visibility = (
     surface: LocalLightSurface,
     s: LocalLightSample,
@@ -363,35 +366,38 @@ export function createLocalLightHelpers(
     return vis;
   };
 
-  /**
-   * Calls `body` for every light that reaches the surface, with the light after its shadow ray. For the direct
-   * light seen on screen, where every light is wanted without noise.
-   */
+  const inLightUnion = (pos: Node<'vec3'>) =>
+    pos.x
+      .greaterThanEqual(ctx.uLocalLightMin.x)
+      .and(pos.x.lessThanEqual(ctx.uLocalLightMax.x))
+      .and(pos.y.greaterThanEqual(ctx.uLocalLightMin.y))
+      .and(pos.y.lessThanEqual(ctx.uLocalLightMax.y))
+      .and(pos.z.greaterThanEqual(ctx.uLocalLightMin.z))
+      .and(pos.z.lessThanEqual(ctx.uLocalLightMax.z));
+
   const forEachLocalLight = (
     surfaceIn: LocalLightSurface,
     maxSteps: number,
     body: (s: LocalLightSample, lit: Node<'vec3'>) => void,
   ): void => {
     const surface = copySurface(surfaceIn);
-    Loop(count, ({ i }) => {
-      const s = sampleLight(int(i), surface);
-      If(s.nDotL.greaterThan(0.0).and(dot(s.light, LUMA).greaterThan(1e-6)), () => {
-        body(s, s.light.mul(visibility(surface, s, maxSteps)));
+    If(count.greaterThan(int(0)).and(inLightUnion(surface.position)), () => {
+      Loop(count, ({ i }) => {
+        const v0 = lights.element(int(i).mul(int(LOCAL_LIGHT_VEC4_COUNT)).toUint());
+        const toL = v0.xyz.sub(surface.position);
+        If(
+          dot(toL, toL).mul(v0.w).lessThan(1.0).and(dot(surface.normal, toL).greaterThan(0.0)),
+          () => {
+            const s = sampleLight(int(i), surface);
+            If(dot(s.light, LUMA).greaterThan(1e-6), () => {
+              body(s, s.light.mul(visibility(surface, s, maxSteps)));
+            });
+          },
+        );
       });
     });
   };
 
-  /**
-   * Light of all the local lights on a surface (times the cosine, like the Sun's direct light in the GI
-   * passes), estimated from one light picked in proportion to what it brings and one shadow ray toward it.
-   * Noisy but unbiased, for the GI passes that average many such estimates. `rand` is uniform in [0, 1] and
-   * independent of anything else the estimate depends on (see `localLightPickNoise`).
-   *
-   * A pick multiplies its light by how unlikely it was, so it can come out well above the true sum when other
-   * lights are in shadow. With `cap`, wherever some pick could go past the cap, every light is summed with a
-   * shadow ray each instead: the cap would cut the picks that came out high and keep the ones that came out
-   * low, and darken the average. Below the cap, which is nearly everywhere, it stays one light and one ray.
-   */
   const sampleOneLocalLight = (
     surfaceIn: LocalLightSurface,
     randIn: Node<'float'>,
@@ -399,27 +405,33 @@ export function createLocalLightHelpers(
     capIn?: LocalLightCap,
   ): Node<'vec3'> => {
     const surface = copySurface(surfaceIn);
-    const rand = randIn.toVar();
-    const cap = capIn && { albedo: capIn.albedo.toVar(), headroom: capIn.headroom.toVar() };
+    const rand = clamp(randIn, float(0.0), float(1.0)).toVar();
+    const capAlbedo = capIn ? capIn.albedo.toVar() : null;
+    const capHeadroomRgb = capIn?.headroom ? capIn.headroom.toVar() : null;
+    const capHeadroomLuma = capIn?.headroomLuma ? capIn.headroomLuma.toVar() : null;
     const result = vec3(0.0).toVar();
-    If(count.greaterThan(int(0)), () => {
+    If(count.greaterThan(int(0)).and(inLightUnion(surface.position)), () => {
       const total = float(0.0).toVar();
-      // Per channel, the most a pick can bring back for each unit of `total`: a pick of light k brings back
-      // at most its light over its weight, times the total
       const pickPeakPerTotal = vec3(0.0).toVar();
+      const pickPeakLumaPerTotal = float(0.0).toVar();
       Loop(count, ({ i }) => {
         const s = sampleLight(int(i), surface);
         const weight = dot(s.light, LUMA).mul(s.nDotL).toVar();
         total.addAssign(weight);
-        if (cap) {
+        if (capHeadroomRgb) {
           If(weight.greaterThan(0.0), () => {
             pickPeakPerTotal.assign(max(pickPeakPerTotal, s.light.mul(s.nDotL).div(weight)));
+          });
+        } else if (capHeadroomLuma && capAlbedo) {
+          If(weight.greaterThan(0.0), () => {
+            pickPeakLumaPerTotal.assign(
+              max(pickPeakLumaPerTotal, dot(capAlbedo.mul(s.light), LUMA).mul(s.nDotL).div(weight)),
+            );
           });
         }
       });
 
       const pickOne = () => {
-        // Just under the total, so rounding in the running sum cannot leave nothing picked
         const target = rand.mul(total).mul(0.9999).toVar();
         const running = float(0.0).toVar();
         const picked = int(-1).toVar();
@@ -444,23 +456,30 @@ export function createLocalLightHelpers(
         });
       };
 
+      const sumAll = () => {
+        Loop(count, ({ i }) => {
+          const s = sampleLight(int(i), surface);
+          If(dot(s.light, LUMA).mul(s.nDotL).greaterThan(0.0), () => {
+            result.addAssign(s.light.mul(s.nDotL).mul(visibility(surface, s, maxSteps)));
+          });
+        });
+      };
+
       If(total.greaterThan(1e-6), () => {
-        if (!cap) {
+        if (!capAlbedo) {
           pickOne();
           return;
         }
-        // A channel needs every light when it has headroom left and a pick could use more than that. One
-        // already at the cap stays there whatever the lights add.
-        const peak = cap.albedo.mul(pickPeakPerTotal).mul(total);
-        const overshoot = min(peak.sub(cap.headroom), cap.headroom);
-        If(max(overshoot.x, max(overshoot.y, overshoot.z)).greaterThan(0.0), () => {
-          Loop(count, ({ i }) => {
-            const s = sampleLight(int(i), surface);
-            If(dot(s.light, LUMA).mul(s.nDotL).greaterThan(0.0), () => {
-              result.addAssign(s.light.mul(s.nDotL).mul(visibility(surface, s, maxSteps)));
-            });
-          });
-        }).Else(pickOne);
+        if (capHeadroomRgb) {
+          const peak = capAlbedo.mul(pickPeakPerTotal).mul(total);
+          const overshoot = min(peak.sub(capHeadroomRgb), capHeadroomRgb);
+          If(max(overshoot.x, max(overshoot.y, overshoot.z)).greaterThan(0.0), sumAll).Else(
+            pickOne,
+          );
+        } else if (capHeadroomLuma) {
+          const peakLuma = pickPeakLumaPerTotal.mul(total);
+          If(peakLuma.greaterThan(capHeadroomLuma), sumAll).Else(pickOne);
+        }
       });
     });
     return result;

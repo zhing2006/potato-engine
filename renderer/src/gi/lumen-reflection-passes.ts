@@ -30,7 +30,7 @@ import {
   vec4,
 } from 'three/tsl';
 import type { Node, StorageBufferNode, StorageTexture } from 'three/webgpu';
-import { LOCAL_LIGHT_GI_SHADOW_STEPS } from './lumen-local-lights.ts';
+import { LOCAL_LIGHT_GI_SHADOW_STEPS, localLightPickNoise } from './lumen-local-lights.ts';
 import { createGpuRayHelpers } from './lumen-ray-trace.ts';
 import {
   decodeGlossyNormal,
@@ -82,15 +82,23 @@ export function createReflectionComputeFn(
   reflectionWriteTex: StorageTexture,
   glossyPass: boolean,
 ) {
-  const { forEachLocalLight, sampleProbeCache, traceRay, traceVisibilityRay } = createGpuRayHelpers(
-    ctx,
-    cacheReadNode,
-  );
+  const { forEachLocalLight, sampleOneLocalLight, sampleProbeCache, traceRay, traceVisibilityRay } =
+    createGpuRayHelpers(ctx, cacheReadNode);
 
   const gAlbedoTex = ctx.gbuffer.textures[0];
   const gNormalTex = ctx.gbuffer.textures[1];
   const gWorldRelTex = ctx.gbuffer.textures[2];
   const glassTex = ctx.glassTarget.texture;
+
+  const computeViewDir = (px: Node<'uint'>, py: Node<'uint'>) => {
+    const ndcX = px.toFloat().add(0.5).div(ctx.uScreenSize.x).mul(2.0).sub(1.0);
+    const ndcY = float(1.0).sub(py.toFloat().add(0.5).div(ctx.uScreenSize.y).mul(2.0));
+    return normalize(
+      ctx.uCamForward
+        .add(ctx.uCamRight.mul(ndcX.mul(ctx.uAspect).mul(ctx.uTanHalfFov)))
+        .add(ctx.uCamUp.mul(ndcY.mul(ctx.uTanHalfFov))),
+    );
+  };
 
   return Fn(() => {
     const px = glossyPass
@@ -102,14 +110,6 @@ export function createReflectionComputeFn(
 
     If(px.lessThan(ctx.uScreenSize.x.toUint()).and(py.lessThan(ctx.uScreenSize.y.toUint())), () => {
       const pix = ivec2(px.toInt(), py.toInt());
-      const ndcX = px.toFloat().add(0.5).div(ctx.uScreenSize.x).mul(2.0).sub(1.0);
-      const ndcY = float(1.0).sub(py.toFloat().add(0.5).div(ctx.uScreenSize.y).mul(2.0));
-      const viewDir = normalize(
-        ctx.uCamForward
-          .add(ctx.uCamRight.mul(ndcX.mul(ctx.uAspect).mul(ctx.uTanHalfFov)))
-          .add(ctx.uCamUp.mul(ndcY.mul(ctx.uTanHalfFov))),
-      ).toVar();
-
       const traceReflection = uint(0).toVar();
       const reflOrigin = vec3(0.0).toVar();
       const reflDir = vec3(0.0, 1.0, 0.0).toVar();
@@ -117,109 +117,172 @@ export function createReflectionComputeFn(
       const reflDiscGain = float(0.0).toVar();
       const glossy = float(0.0).toVar();
 
-      const albedoSample = textureLoad(gAlbedoTex, pix);
-      const relPosSample = textureLoad(gWorldRelTex, pix);
-      const isSurface = albedoSample.w.greaterThanEqual(0.05);
-      If(isSurface, () => {
-        const normalSample = textureLoad(gNormalTex, pix);
-        const roughness = clamp(normalSample.w, float(0.0), float(1.0));
-        If(roughness.lessThan(ctx.uTraceMaxRoughness), () => {
-          const worldNormal = normalize(normalSample.xyz.mul(2.0).sub(1.0)).toVar();
-          traceReflection.assign(uint(1));
-          reflOrigin.assign(relPosSample.xyz.add(ctx.uCameraPos).add(worldNormal.mul(0.02)));
-          reflDir.assign(reflect(viewDir, worldNormal));
+      if (glossyPass) {
+        // Glass is never glossy, so sky/rough pixels skip full-res G-Buffer normal/worldPos loads
+        If(textureLoad(gAlbedoTex, pix).w.greaterThanEqual(0.05), () => {
+          const normalSample = textureLoad(gNormalTex, pix);
+          const roughness = clamp(normalSample.w, float(0.0), float(1.0));
+          If(
+            roughness
+              .greaterThanEqual(MIRROR_MAX_ROUGHNESS)
+              .and(roughness.lessThan(ctx.uTraceMaxRoughness)),
+            () => {
+              const relPosSample = textureLoad(gWorldRelTex, pix);
+              const coveredByGlass = uint(0).toVar();
+              If(ctx.uHasGlass.greaterThan(0.5), () => {
+                const glassSample = textureLoad(glassTex, pix);
+                const opaqueDist = length(relPosSample.xyz);
+                If(
+                  glassSample.w.greaterThan(0.0).and(glassSample.w.lessThan(opaqueDist.sub(0.004))),
+                  () => {
+                    coveredByGlass.assign(uint(1));
+                  },
+                );
+              });
 
-          If(roughness.lessThan(MIRROR_MAX_ROUGHNESS), () => {
-            reflDiscGain.assign(1.0);
-          }).Else(() => {
-            glossy.assign(1.0);
-            if (!glossyPass) return;
-            // The R2 low-discrepancy sequence over the pixel's rays, started at a random point in each
-            // pixel: every pixel's own run of samples covers the lobe evenly, so no pattern outlives the
-            // accumulation. Both starts are white noise; a structured noise's pattern would show in what
-            // the pixel's few rays (one every fourth frame) leave unconverged.
-            const frameCycle = floor(ctx.uGlossyFrame.div(GLOSSY_BLOCK_OFFSETS.length)).mod(
-              float(1024.0),
-            );
-            const startX = pixelNoise2(px.toFloat(), py.toFloat()).y;
-            const startY = fract(
-              sin(px.toFloat().mul(39.3468).add(py.toFloat().mul(11.1352))).mul(24634.6345),
-            );
-            const u1 = fract(startX.add(frameCycle.mul(0.7548776662)));
-            const u2 = fract(startY.add(frameCycle.mul(0.569840291)));
+              If(coveredByGlass.equal(uint(0)), () => {
+                const viewDir = computeViewDir(px, py).toVar();
+                const worldNormal = normalize(normalSample.xyz.mul(2.0).sub(1.0)).toVar();
+                traceReflection.assign(uint(1));
+                glossy.assign(1.0);
+                reflOrigin.assign(relPosSample.xyz.add(ctx.uCameraPos).add(worldNormal.mul(0.02)));
+                reflDir.assign(reflect(viewDir, worldNormal));
 
-            // A microfacet normal drawn from the GGX distribution of normals visible from the viewer
-            // (Heitz 2018, "Sampling the GGX Distribution of Visible Normals"), in the surface's frame
-            const upRef = select(
-              abs(worldNormal.y).lessThan(0.92),
-              vec3(0.0, 1.0, 0.0),
-              vec3(1.0, 0.0, 0.0),
-            );
-            const tangent = normalize(cross(upRef, worldNormal)).toVar();
-            const bitangent = cross(worldNormal, tangent).toVar();
-            const toViewer = viewDir.negate();
-            const view = vec3(
-              dot(toViewer, tangent),
-              dot(toViewer, bitangent),
-              max(dot(toViewer, worldNormal), float(1e-3)),
-            );
-            const alpha = roughness.mul(roughness);
-            const stretched = normalize(vec3(view.x.mul(alpha), view.y.mul(alpha), view.z)).toVar();
-            const lenSq = stretched.x.mul(stretched.x).add(stretched.y.mul(stretched.y));
-            const t1 = select(
-              lenSq.greaterThan(1e-8),
-              vec3(stretched.y.negate(), stretched.x, 0.0).div(sqrt(max(lenSq, float(1e-8)))),
-              vec3(1.0, 0.0, 0.0),
-            ).toVar();
-            const t2 = cross(stretched, t1);
-            const radius = sqrt(u1);
-            const phi = u2.mul(6.2831853);
-            const p1 = radius.mul(cos(phi)).toVar();
-            const s = stretched.z.add(1.0).mul(0.5);
-            const p2 = mix(
-              sqrt(max(float(1.0).sub(p1.mul(p1)), float(0.0))),
-              radius.mul(sin(phi)),
-              s,
-            );
-            const onHemisphere = t1
-              .mul(p1)
-              .add(t2.mul(p2))
-              .add(
-                stretched.mul(sqrt(max(float(1.0).sub(p1.mul(p1)).sub(p2.mul(p2)), float(0.0)))),
-              );
-            const facet = normalize(
-              vec3(
-                onHemisphere.x.mul(alpha),
-                onHemisphere.y.mul(alpha),
-                max(onHemisphere.z, float(0.0)),
-              ),
-            );
-            const facetWorld = tangent
-              .mul(facet.x)
-              .add(bitangent.mul(facet.y))
-              .add(worldNormal.mul(facet.z));
-            const sampled = reflect(viewDir, facetWorld);
-            // A direction that ends up under the surface keeps the mirror direction
-            If(dot(sampled, worldNormal).greaterThan(0.01), () => {
-              reflDir.assign(sampled);
+                // The R2 low-discrepancy sequence over the pixel's rays, started at a random point in each
+                // pixel: every pixel's own run of samples covers the lobe evenly, so no pattern outlives the
+                // accumulation. Both starts are white noise; a structured noise's pattern would show in what
+                // the pixel's few rays (one every fourth frame) leave unconverged.
+                const frameCycle = floor(ctx.uGlossyFrame.div(GLOSSY_BLOCK_OFFSETS.length)).mod(
+                  float(1024.0),
+                );
+                const startX = pixelNoise2(px.toFloat(), py.toFloat()).y;
+                const startY = fract(
+                  sin(px.toFloat().mul(39.3468).add(py.toFloat().mul(11.1352))).mul(24634.6345),
+                );
+                const u1 = fract(startX.add(frameCycle.mul(0.7548776662)));
+                const u2 = fract(startY.add(frameCycle.mul(0.569840291)));
+
+                // A microfacet normal drawn from the GGX distribution of normals visible from the viewer
+                // (Heitz 2018, "Sampling the GGX Distribution of Visible Normals"), in the surface's frame
+                const upRef = select(
+                  abs(worldNormal.y).lessThan(0.92),
+                  vec3(0.0, 1.0, 0.0),
+                  vec3(1.0, 0.0, 0.0),
+                );
+                const tangent = normalize(cross(upRef, worldNormal)).toVar();
+                const bitangent = cross(worldNormal, tangent).toVar();
+                const toViewer = viewDir.negate();
+                const view = vec3(
+                  dot(toViewer, tangent),
+                  dot(toViewer, bitangent),
+                  max(dot(toViewer, worldNormal), float(1e-3)),
+                );
+                const alpha = roughness.mul(roughness);
+                const stretched = normalize(
+                  vec3(view.x.mul(alpha), view.y.mul(alpha), view.z),
+                ).toVar();
+                const lenSq = stretched.x.mul(stretched.x).add(stretched.y.mul(stretched.y));
+                const t1 = select(
+                  lenSq.greaterThan(1e-8),
+                  vec3(stretched.y.negate(), stretched.x, 0.0).div(sqrt(max(lenSq, float(1e-8)))),
+                  vec3(1.0, 0.0, 0.0),
+                ).toVar();
+                const t2 = cross(stretched, t1);
+                const radius = sqrt(u1);
+                const phi = u2.mul(6.2831853);
+                const p1 = radius.mul(cos(phi)).toVar();
+                const s = stretched.z.add(1.0).mul(0.5);
+                const p2 = mix(
+                  sqrt(max(float(1.0).sub(p1.mul(p1)), float(0.0))),
+                  radius.mul(sin(phi)),
+                  s,
+                );
+                const onHemisphere = t1
+                  .mul(p1)
+                  .add(t2.mul(p2))
+                  .add(
+                    stretched.mul(
+                      sqrt(max(float(1.0).sub(p1.mul(p1)).sub(p2.mul(p2)), float(0.0))),
+                    ),
+                  );
+                const facet = normalize(
+                  vec3(
+                    onHemisphere.x.mul(alpha),
+                    onHemisphere.y.mul(alpha),
+                    max(onHemisphere.z, float(0.0)),
+                  ),
+                );
+                const facetWorld = tangent
+                  .mul(facet.x)
+                  .add(bitangent.mul(facet.y))
+                  .add(worldNormal.mul(facet.z));
+                const sampled = reflect(viewDir, facetWorld);
+                // A direction that ends up under the surface keeps the mirror direction
+                If(dot(sampled, worldNormal).greaterThan(0.01), () => {
+                  reflDir.assign(sampled);
+                });
+              });
+            },
+          );
+        });
+      } else {
+        const isSurface = textureLoad(gAlbedoTex, pix).w.greaterThanEqual(0.05);
+        const relPosLoaded = uint(0).toVar();
+        const relPosVec = vec3(0.0).toVar();
+        const viewDir = vec3(0.0, 0.0, -1.0).toVar();
+        const viewDirReady = uint(0).toVar();
+        const ensureViewDir = () => {
+          If(viewDirReady.equal(uint(0)), () => {
+            viewDir.assign(computeViewDir(px, py));
+            viewDirReady.assign(uint(1));
+          });
+        };
+
+        If(isSurface, () => {
+          const normalSample = textureLoad(gNormalTex, pix);
+          const roughness = clamp(normalSample.w, float(0.0), float(1.0));
+          If(roughness.lessThan(ctx.uTraceMaxRoughness), () => {
+            If(roughness.lessThan(MIRROR_MAX_ROUGHNESS), () => {
+              ensureViewDir();
+              const worldNormal = normalize(normalSample.xyz.mul(2.0).sub(1.0));
+              const relSample = textureLoad(gWorldRelTex, pix).xyz;
+              relPosVec.assign(relSample);
+              relPosLoaded.assign(uint(1));
+              traceReflection.assign(uint(1));
+              reflOrigin.assign(relSample.add(ctx.uCameraPos).add(worldNormal.mul(0.02)));
+              reflDir.assign(reflect(viewDir, worldNormal));
+              reflDiscGain.assign(1.0);
+            }).Else(() => {
+              glossy.assign(1.0);
             });
           });
         });
-      });
 
-      // The nearest glass surface in front of the opaque one takes the ray over
-      const glassSample = textureLoad(glassTex, pix);
-      const opaqueDist = select(isSurface, length(relPosSample.xyz), float(1e9));
-      If(glassSample.w.greaterThan(0.0).and(glassSample.w.lessThan(opaqueDist.sub(0.004))), () => {
-        const glassNormal = normalize(glassSample.xyz);
-        traceReflection.assign(uint(1));
-        reflOrigin.assign(
-          ctx.uCameraPos.add(viewDir.mul(glassSample.w)).add(glassNormal.mul(0.02)),
-        );
-        reflDir.assign(reflect(viewDir, glassNormal));
-        reflDiscGain.assign(1.0);
-        glossy.assign(0.0);
-      });
+        // The nearest glass surface in front of the opaque one takes the ray over
+        If(ctx.uHasGlass.greaterThan(0.5), () => {
+          const glassSample = textureLoad(glassTex, pix);
+          If(glassSample.w.greaterThan(0.0), () => {
+            const opaqueDist = float(1e9).toVar();
+            If(isSurface, () => {
+              If(relPosLoaded.equal(uint(0)), () => {
+                relPosVec.assign(textureLoad(gWorldRelTex, pix).xyz);
+              });
+              opaqueDist.assign(length(relPosVec));
+            });
+            If(glassSample.w.lessThan(opaqueDist.sub(0.004)), () => {
+              ensureViewDir();
+              const glassNormal = normalize(glassSample.xyz);
+              traceReflection.assign(uint(1));
+              reflOrigin.assign(
+                ctx.uCameraPos.add(viewDir.mul(glassSample.w)).add(glassNormal.mul(0.02)),
+              );
+              reflDir.assign(reflect(viewDir, glassNormal));
+              reflDiscGain.assign(1.0);
+              glossy.assign(0.0);
+            });
+          });
+        });
+      }
 
       const result = vec4(0.0).toVar();
       if (glossyPass) {
@@ -257,13 +320,6 @@ export function createReflectionComputeFn(
               hitSun.assign(ctx.uSunColor.mul(hitNDotS).mul(hitVis.transmittance));
             });
           });
-          forEachLocalLight(
-            { position: hitSurface, normal: reflHit.hitNormal, shadowOrigin: hitPos },
-            LOCAL_LIGHT_GI_SHADOW_STEPS,
-            (s, lit) => {
-              hitSun.addAssign(lit.mul(s.nDotL));
-            },
-          );
           const hitGi = sampleProbeCache(hitPos, reflHit.hitNormal, LUMEN_PROBE_SAMPLE_CONFIG);
           // A glossy ray leaves out the glow of a light's fixture (glowOnly) as it does the Sun's disc: on a
           // glossy finish that light's highlight is the analytic one
@@ -272,7 +328,31 @@ export function createReflectionComputeFn(
             hitMat1.xyz,
             hitMat1.xyz.mul(ctx.materialProp(reflHit.hitMat, 3).z),
           );
-          reflRadiance.assign(hitEmission.add(hitMat0.xyz.mul(hitSun.add(hitGi))));
+          const baseRad = hitEmission.add(hitMat0.xyz.mul(hitSun.add(hitGi))).toVar();
+          if (glossyPass) {
+            const localLit = sampleOneLocalLight(
+              { position: hitSurface, normal: reflHit.hitNormal, shadowOrigin: hitPos },
+              localLightPickNoise(py.mul(ctx.uScreenSize.x.toUint()).add(px), ctx.uGlossyFrame),
+              LOCAL_LIGHT_GI_SHADOW_STEPS,
+              {
+                albedo: hitMat0.xyz.mul(reflHit.transmittance),
+                headroomLuma: float(GLOSSY_RAY_LUMINANCE_MAX).sub(
+                  dot(baseRad.mul(reflHit.transmittance), vec3(0.2126, 0.7152, 0.0722)),
+                ),
+              },
+            );
+            reflRadiance.assign(baseRad.add(hitMat0.xyz.mul(localLit)));
+          } else {
+            const localSum = vec3(0.0).toVar();
+            forEachLocalLight(
+              { position: hitSurface, normal: reflHit.hitNormal, shadowOrigin: hitPos },
+              LOCAL_LIGHT_GI_SHADOW_STEPS,
+              (s, lit) => {
+                localSum.addAssign(lit.mul(s.nDotL));
+              },
+            );
+            reflRadiance.assign(baseRad.add(hitMat0.xyz.mul(localSum)));
+          }
           reflDist.assign(max(reflHit.hitDist, float(1e-3)));
         });
         const radiance = reflRadiance.mul(reflHit.transmittance).toVar();
@@ -485,11 +565,9 @@ export function createReflectionTemporalComputeFn(
     If(px.lessThan(ctx.uScreenSize.x.toUint()).and(py.lessThan(ctx.uScreenSize.y.toUint())), () => {
       const pix = ivec2(px.toInt(), py.toInt());
       const current = textureLoad(filteredTex, pix);
-      const nextRadiance = vec4(0.0).toVar();
-      const nextSurface = vec4(0.0).toVar();
-      const nextMoments = vec4(0.0).toVar();
-
-      If(current.w.lessThan(0.0), () => {
+      If(current.w.greaterThanEqual(0.0), () => {
+        textureStore(write.surface, uvec2(px, py), vec4(0.0)).toWriteOnly();
+      }).Else(() => {
         const normalSample = textureLoad(gNormalTex, pix);
         const worldNormal = normalize(normalSample.xyz.mul(2.0).sub(1.0)).toVar();
         const roughness = normalSample.w;
@@ -699,16 +777,18 @@ export function createReflectionTemporalComputeFn(
 
         // With neither a ray nor a history the pixel has no reflection yet; the composite then gives it
         // what a rough finish reflects
-        nextRadiance.assign(vec4(outRadiance, outLength).mul(hasResult));
-        nextSurface.assign(
-          vec4(viewDist, outHitDist, roughness, encodeGlossyNormal(worldNormal)).mul(hasResult),
-        );
-        nextMoments.assign(vec4(outFast, outDeviation).mul(hasResult));
+        If(hasResult.greaterThan(0.5), () => {
+          textureStore(write.radiance, uvec2(px, py), vec4(outRadiance, outLength)).toWriteOnly();
+          textureStore(
+            write.surface,
+            uvec2(px, py),
+            vec4(viewDist, outHitDist, roughness, encodeGlossyNormal(worldNormal)),
+          ).toWriteOnly();
+          textureStore(write.moments, uvec2(px, py), vec4(outFast, outDeviation)).toWriteOnly();
+        }).Else(() => {
+          textureStore(write.surface, uvec2(px, py), vec4(0.0)).toWriteOnly();
+        });
       });
-
-      textureStore(write.radiance, uvec2(px, py), nextRadiance).toWriteOnly();
-      textureStore(write.surface, uvec2(px, py), nextSurface).toWriteOnly();
-      textureStore(write.moments, uvec2(px, py), nextMoments).toWriteOnly();
     });
   });
 }
@@ -746,10 +826,10 @@ export function createReflectionPostBlurComputeFn(
       const pix = ivec2(px.toInt(), py.toInt());
       // Glossy pixels are the ones the filter pass wrote a glossy value (a < 0) for
       If(textureLoad(filteredTex, pix).w.lessThan(0.0), () => {
-        const center = textureLoad(history.radiance, pix);
         const surface = textureLoad(history.surface, pix);
         const result = vec4(0.0).toVar();
         If(surface.w.greaterThan(0.5), () => {
+          const center = textureLoad(history.radiance, pix);
           const normal = normalize(textureLoad(gNormalTex, pix).xyz.mul(2.0).sub(1.0)).toVar();
           const viewDist = surface.x;
           const hitDist = surface.y;

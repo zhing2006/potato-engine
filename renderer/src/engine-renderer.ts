@@ -3,6 +3,7 @@ import {
   BoxGeometry,
   Color,
   type DataArrayTexture,
+  Frustum,
   InstancedBufferAttribute,
   InstancedMesh,
   Matrix4,
@@ -145,6 +146,7 @@ export class EngineRenderer {
 
     this.chunkManager = new ChunkMeshManager({
       material: this.giPipeline.voxelMaterial,
+      staticMaterial: this.giPipeline.staticVoxelMaterial,
       transmissiveMaterial: this.giPipeline.glassMaterial,
       registry: this.simulation.materials,
       enableVertexAO: options.enableVertexAO ?? true,
@@ -205,6 +207,7 @@ export class EngineRenderer {
 
     this.chunkManager = new ChunkMeshManager({
       material: this.giPipeline.voxelMaterial,
+      staticMaterial: this.giPipeline.staticVoxelMaterial,
       transmissiveMaterial: this.giPipeline.glassMaterial,
       registry: nextSim.materials,
       enableVertexAO: this.chunkManager.vertexAOEnabled,
@@ -265,19 +268,32 @@ export class EngineRenderer {
     const extraRenderStages = hasForeground ? 1 : 0;
     let totalShaders = 1;
 
-    await this.giPipeline.precompileAsync(this.renderer, this.scene, this.camera, this.simulation, {
-      foregroundProbeWriteNode: this.foreground.probeWriteNode,
-      glassScene: this.chunkManager.hasTransmissiveMeshes ? this.glassScene : null,
-      onProgress: (completed, total) => {
-        totalShaders = total + extraRenderStages;
-        onProgress?.({
-          stage: 'shaders',
-          completed,
-          total: totalShaders,
-          fraction: totalShaders > 0 ? completed / totalShaders : 1,
-        });
-      },
-    });
+    // Ensure debris InstancedMesh is visible during shader precompilation so its pipeline is cached
+    const prevDebrisVis = this.debrisMesh.visible;
+    this.debrisMesh.visible = true;
+    try {
+      await this.giPipeline.precompileAsync(
+        this.renderer,
+        this.scene,
+        this.camera,
+        this.simulation,
+        {
+          foregroundProbeWriteNode: this.foreground.probeWriteNode,
+          glassScene: this.chunkManager.hasTransmissiveMeshes ? this.glassScene : null,
+          onProgress: (completed, total) => {
+            totalShaders = total + extraRenderStages;
+            onProgress?.({
+              stage: 'shaders',
+              completed,
+              total: totalShaders,
+              fraction: totalShaders > 0 ? completed / totalShaders : 1,
+            });
+          },
+        },
+      );
+    } finally {
+      this.debrisMesh.visible = prevDebrisVis;
+    }
 
     if (hasForeground) {
       await this.renderer.compileAsync(this.foreground.scene, this.foreground.camera);
@@ -340,13 +356,22 @@ export class EngineRenderer {
 
     this.timelineEvents.update();
 
+    let visibleGlassScene: Scene | null = null;
+    if (this.chunkManager.hasTransmissiveMeshes) {
+      _projScreen.multiplyMatrices(this.camera.projectionMatrix, this.camera.matrixWorldInverse);
+      _frustum.setFromProjectionMatrix(_projScreen, this.camera.coordinateSystem);
+      if (this.chunkManager.hasVisibleTransmissiveMeshes(_frustum)) {
+        visibleGlassScene = this.glassScene;
+      }
+    }
+
     this.gpuTimer.beginFrame();
     this.giPipeline.renderFrame(
       this.renderer,
       this.scene,
       this.camera,
       this.simulation,
-      this.chunkManager.hasTransmissiveMeshes ? this.glassScene : null,
+      visibleGlassScene,
       this.gpuTimer,
     );
     this.gpuTimer.mark('foreground');
@@ -400,6 +425,7 @@ export class EngineRenderer {
 
     this.debrisMesh = new InstancedMesh(geom, this.giPipeline.voxelMaterial, MAX_RENDERED_DEBRIS);
     this.debrisMesh.count = 0;
+    this.debrisMesh.visible = false;
     this.debrisMesh.frustumCulled = false;
     this.scene.add(this.debrisMesh);
   }
@@ -407,9 +433,11 @@ export class EngineRenderer {
   private syncDebrisInstances(particles: readonly DebrisParticle[]): void {
     const count = Math.min(MAX_RENDERED_DEBRIS, particles.length);
     this.debrisMesh.count = count;
+    this.debrisMesh.visible = count > 0;
     if (count === 0) return;
 
     const matDataArr = this.debrisColorAttr.array as Float32Array;
+    const materials = this.simulation.materials;
     for (let i = 0; i < count; i++) {
       const p = particles[i];
       const scale = Math.max(0.2, 1 - (p.ageSec / p.lifetimeSec) ** 3);
@@ -418,17 +446,23 @@ export class EngineRenderer {
       _m4.scale(_scaleVec);
       this.debrisMesh.setMatrixAt(i, _m4);
 
-      const matDef = this.simulation.materials.get(p.materialId);
+      const matDef = materials.get(p.materialId);
       matDataArr[i * 3] = matDef?.textureLayer ?? 0;
       matDataArr[i * 3 + 1] = 1.0;
       matDataArr[i * 3 + 2] = p.materialId;
     }
+    this.debrisMesh.instanceMatrix.clearUpdateRanges();
+    this.debrisMesh.instanceMatrix.addUpdateRange(0, count * 16);
     this.debrisMesh.instanceMatrix.needsUpdate = true;
+    this.debrisColorAttr.clearUpdateRanges();
+    this.debrisColorAttr.addUpdateRange(0, count * 3);
     this.debrisColorAttr.needsUpdate = true;
   }
 }
 
 const _m4 = new Matrix4();
+const _projScreen = new Matrix4();
+const _frustum = new Frustum();
 const _scaleVec = new Vector3();
 const _camPos = new Vector3();
 const _camDir = new Vector3();

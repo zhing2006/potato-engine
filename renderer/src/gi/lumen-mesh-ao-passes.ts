@@ -18,6 +18,7 @@ import {
   min,
   mix,
   normalize,
+  select,
   sign,
   sin,
   smoothstep,
@@ -89,15 +90,18 @@ export function createMeshAoTileComputeFn(ctx: LumenPassContext, outputTex: Stor
     const ty = globalId.y;
 
     If(tileInBounds(ctx, tx, ty), () => {
-      const maxX = ctx.uScreenSize.x.sub(1.0);
-      const maxY = ctx.uScreenSize.y.sub(1.0);
-      const baseX = tx.toFloat().mul(MESH_AO_TILE_PX);
-      const baseY = ty.toFloat().mul(MESH_AO_TILE_PX);
+      const maxXI = ctx.uScreenSize.x.toInt().sub(int(1));
+      const maxYI = ctx.uScreenSize.y.toInt().sub(int(1));
+      const baseXI = tx.toInt().mul(int(MESH_AO_TILE_PX));
+      const baseYI = ty.toInt().mul(int(MESH_AO_TILE_PX));
       const found = float(0.0).toVar();
       Loop(MESH_AO_TILE_PX * MESH_AO_TILE_PX, ({ i }) => {
+        const uI = uint(i);
+        const rawX = baseXI.add(uI.bitAnd(uint(MESH_AO_TILE_PX - 1)).toInt());
+        const rawY = baseYI.add(uI.shiftRight(uint(3)).toInt());
         const pix = ivec2(
-          min(baseX.add(int(i).mod(int(MESH_AO_TILE_PX)).toFloat()), maxX).toInt(),
-          min(baseY.add(int(i).div(int(MESH_AO_TILE_PX)).toFloat()), maxY).toInt(),
+          select(rawX.lessThan(maxXI), rawX, maxXI),
+          select(rawY.lessThan(maxYI), rawY, maxYI),
         );
         found.assign(
           max(found, textureLoad(gVelocityTex, pix).w.greaterThan(MESH_SURFACE_MIN).toFloat()),
@@ -126,15 +130,14 @@ export function createMeshAoTileSpreadComputeFn(
       const maxTile = (axis === 'x' ? ctx.uScreenSize.x : ctx.uScreenSize.y)
         .div(MESH_AO_TILE_PX)
         .ceil()
-        .sub(1.0);
-      const along = (axis === 'x' ? tx : ty).toFloat();
+        .toInt()
+        .sub(int(1));
+      const along = (axis === 'x' ? tx : ty).toInt();
       const found = float(0.0).toVar();
       Loop(MESH_AO_MASK_SPREAD_TILES * 2 + 1, ({ i }) => {
-        const t = clamp(
-          along.add(int(i).toFloat()).sub(MESH_AO_MASK_SPREAD_TILES),
-          float(0.0),
-          maxTile,
-        ).toInt();
+        const rawT = along.add(int(i)).sub(int(MESH_AO_MASK_SPREAD_TILES));
+        const posT = select(rawT.greaterThan(int(0)), rawT, int(0));
+        const t = select(posT.lessThan(maxTile), posT, maxTile);
         const tile = axis === 'x' ? ivec2(t, ty.toInt()) : ivec2(tx.toInt(), t);
         found.assign(max(found, textureLoad(inputTex, tile).x));
       });
@@ -144,8 +147,14 @@ export function createMeshAoTileSpreadComputeFn(
 }
 
 /** Whether the mask says a mesh pixel may be within the search radius of pixel (`px`, `py`). */
-function nearMesh(maskTex: StorageTexture, px: Node<'uint'>, py: Node<'uint'>) {
-  const tile = ivec2(px.div(uint(MESH_AO_TILE_PX)).toInt(), py.div(uint(MESH_AO_TILE_PX)).toInt());
+export function nearMesh(maskTex: StorageTexture, px: Node<'uint'>, py: Node<'uint'>) {
+  const tile = ivec2(px.shiftRight(uint(3)).toInt(), py.shiftRight(uint(3)).toInt());
+  return textureLoad(maskTex, tile).x.greaterThan(0.5);
+}
+
+/** Whether the mask says a mesh pixel may be within the search radius of pixel `pix`. */
+export function nearMeshIvec2(maskTex: StorageTexture, pix: Node<'ivec2'>) {
+  const tile = ivec2(pix.x.div(int(MESH_AO_TILE_PX)), pix.y.div(int(MESH_AO_TILE_PX)));
   return textureLoad(maskTex, tile).x.greaterThan(0.5);
 }
 
@@ -171,14 +180,17 @@ export function createMeshAoTraceComputeFn(
     const py = globalId.y;
 
     If(px.lessThan(ctx.uScreenSize.x.toUint()).and(py.lessThan(ctx.uScreenSize.y.toUint())), () => {
-      const pix = ivec2(px.toInt(), py.toInt());
-      const visibility = float(1.0).toVar();
-      const viewDepth = float(0.0).toVar();
-      const surfaceKind = float(0.0).toVar();
+      const maskSample = textureLoad(
+        maskTex,
+        ivec2(px.shiftRight(uint(3)).toInt(), py.shiftRight(uint(3)).toInt()),
+      );
+      If(maskSample.x.greaterThan(0.5), () => {
+        const pix = ivec2(px.toInt(), py.toInt());
+        const visibility = float(1.0).toVar();
+        const viewDepth = float(0.0).toVar();
+        const surfaceKind = float(0.0).toVar();
 
-      If(
-        nearMesh(maskTex, px, py).and(textureLoad(gAlbedoTex, pix).w.greaterThanEqual(0.05)),
-        () => {
+        If(textureLoad(gAlbedoTex, pix).w.greaterThanEqual(0.05), () => {
           const cRel = textureLoad(gWorldRelTex, pix).xyz.toVar();
           viewDepth.assign(max(dot(cRel, ctx.uCamForward), float(1e-3)));
           surfaceKind.assign(textureLoad(gVelocityTex, pix).w);
@@ -319,14 +331,16 @@ export function createMeshAoTraceComputeFn(
               visibility.assign(clamp(sumOpen.div(sumFree), float(0.0), float(1.0)));
             });
           });
-        },
-      );
+        });
 
-      textureStore(
-        outputTex,
-        uvec2(px, py),
-        vec4(visibility, viewDepth, surfaceKind, 1.0),
-      ).toWriteOnly();
+        textureStore(
+          outputTex,
+          uvec2(px, py),
+          vec4(visibility, viewDepth, surfaceKind, 1.0),
+        ).toWriteOnly();
+      }).Else(() => {
+        textureStore(outputTex, uvec2(px, py), vec4(1.0, 0.0, 0.0, 1.0)).toWriteOnly();
+      });
     });
   });
 }
@@ -351,10 +365,13 @@ export function createMeshAoBlurComputeFn(
     const py = globalId.y;
 
     If(px.lessThan(ctx.uScreenSize.x.toUint()).and(py.lessThan(ctx.uScreenSize.y.toUint())), () => {
-      const pix = ivec2(px.toInt(), py.toInt());
-      const result = float(1.0).toVar();
-
-      If(nearMesh(maskTex, px, py), () => {
+      const maskSample = textureLoad(
+        maskTex,
+        ivec2(px.shiftRight(uint(3)).toInt(), py.shiftRight(uint(3)).toInt()),
+      );
+      If(maskSample.x.greaterThan(0.5), () => {
+        const pix = ivec2(px.toInt(), py.toInt());
+        const result = float(1.0).toVar();
         const center = textureLoad(inputTex, pix);
         If(center.y.greaterThan(0.0), () => {
           const cNormal = normalize(textureLoad(gNormalTex, pix).xyz.mul(2.0).sub(1.0)).toVar();
@@ -397,9 +414,9 @@ export function createMeshAoBlurComputeFn(
             mix(center.x, sum.div(max(sumW, float(1e-4))), sumW.greaterThan(1e-4).toFloat()),
           );
         });
-      });
 
-      textureStore(outputTex, uvec2(px, py), vec4(result, 0.0, 0.0, 1.0)).toWriteOnly();
+        textureStore(outputTex, uvec2(px, py), vec4(result, 0.0, 0.0, 1.0)).toWriteOnly();
+      });
     });
   });
 }

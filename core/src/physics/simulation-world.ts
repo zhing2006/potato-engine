@@ -11,11 +11,12 @@ import {
   bodyLocalToWorld,
   computeBodyWorldAabb,
   computeDominantAlbedo,
+  rayReachesAabb,
   rotateByQuat,
   traceLightVisibility,
   worldToBodyLocal,
 } from './body-math.ts';
-import { moveCharacterInWorld, overlapsSolidWorldOrBodies } from './character-mover.ts';
+import { moveCharacterInWorld, overlapsSolidWithBodyList } from './character-mover.ts';
 import {
   removeMatchingDebrisParticles,
   spawnDebrisFromSamples,
@@ -62,7 +63,17 @@ export class SimulationWorld {
   physicsWorld: RAPIER.World;
 
   private readonly bodies = new Map<number, InternalBodyRecord>();
+  private dynamicBodiesCache: DynamicVoxelBody[] | null = null;
   private readonly staticColliders = new StaticColliderCache();
+  private readonly restoreTouchedBricks = new Set<number>();
+  private readonly boundOverlapsSolid: (
+    minX: number,
+    minY: number,
+    minZ: number,
+    maxX: number,
+    maxY: number,
+    maxZ: number,
+  ) => boolean;
   private fixedAnchorBody: RAPIER.RigidBody;
 
   readonly debrisParticles: DebrisParticle[] = [];
@@ -84,6 +95,8 @@ export class SimulationWorld {
     this.physicsWorld.integrationParameters.dt = FIXED_TIMESTEP_SEC;
 
     this.fixedAnchorBody = this.physicsWorld.createRigidBody(RAPIER.RigidBodyDesc.fixed());
+    this.boundOverlapsSolid = (minX, minY, minZ, maxX, maxY, maxZ) =>
+      this.overlapsSolid(minX, minY, minZ, maxX, maxY, maxZ);
   }
 
   get tick(): number {
@@ -102,8 +115,15 @@ export class SimulationWorld {
     this.interpolationAlpha = Math.max(0, Math.min(1, alpha));
   }
 
+  private getDynamicBodiesView(): readonly DynamicVoxelBody[] {
+    if (!this.dynamicBodiesCache) {
+      this.dynamicBodiesCache = Array.from(this.bodies.values(), (r) => r.publicBody);
+    }
+    return this.dynamicBodiesCache;
+  }
+
   getDynamicBodies(): DynamicVoxelBody[] {
-    return Array.from(this.bodies.values(), (r) => r.publicBody);
+    return this.getDynamicBodiesView().slice();
   }
 
   getDynamicBody(entityId: number): DynamicVoxelBody | undefined {
@@ -159,9 +179,15 @@ export class SimulationWorld {
     this.currentTick++;
 
     for (const rec of this.bodies.values()) {
+      const b = rec.publicBody;
+      const wasSleeping = b.sleeping;
+      const nowSleeping = rec.rigidBody.isSleeping();
+      b.sleeping = nowSleeping;
+      if (wasSleeping && nowSleeping) {
+        continue;
+      }
       const pos = rec.rigidBody.translation();
       const rot = rec.rigidBody.rotation();
-      const b = rec.publicBody;
       b.position[0] = pos.x;
       b.position[1] = pos.y;
       b.position[2] = pos.z;
@@ -169,8 +195,7 @@ export class SimulationWorld {
       b.rotation[1] = rot.y;
       b.rotation[2] = rot.z;
       b.rotation[3] = rot.w;
-      b.sleeping = rec.rigidBody.isSleeping();
-      if (!b.sleeping) this.staticColliders.evictDirty = true;
+      if (!nowSleeping) this.staticColliders.evictDirty = true;
       b.worldAabb = computeBodyWorldAabb(b);
     }
 
@@ -239,6 +264,7 @@ export class SimulationWorld {
       rigidBody,
       colliderHandles,
     });
+    this.dynamicBodiesCache = null;
     this.staticColliders.evictDirty = true;
 
     this.pendingEvents.push({
@@ -271,7 +297,7 @@ export class SimulationWorld {
     if (len < 1e-9) return { blocked: false, transmittance: [1, 1, 1] };
     return traceLightVisibility(
       this.staticVolume,
-      this.getDynamicBodies(),
+      this.getDynamicBodiesView(),
       this.materials.getTransmissionLut(),
       originX,
       originY,
@@ -320,44 +346,38 @@ export class SimulationWorld {
     }
 
     for (const { publicBody } of this.bodies.values()) {
-      const [minX, minY, minZ, maxX, maxY, maxZ] = publicBody.worldAabb;
-      // Quick ray-AABB rejection in world space
-      let tMin = 0;
-      let tMax = bestDist;
-      const axes: Array<[number, number, number, number]> = [
-        [originX, ndx, minX, maxX],
-        [originY, ndy, minY, maxY],
-        [originZ, ndz, minZ, maxZ],
-      ];
-      let aabbHit = true;
-      for (const [o, d, b0, b1] of axes) {
-        if (Math.abs(d) < 1e-12) {
-          if (o < b0 || o > b1) {
-            aabbHit = false;
-            break;
-          }
-        } else {
-          const invD = 1 / d;
-          let t1 = (b0 - o) * invD;
-          let t2 = (b1 - o) * invD;
-          if (t1 > t2) {
-            const tmp = t1;
-            t1 = t2;
-            t2 = tmp;
-          }
-          if (t1 > tMin) tMin = t1;
-          if (t2 < tMax) tMax = t2;
-          if (tMin > tMax) {
-            aabbHit = false;
-            break;
-          }
-        }
+      if (
+        !rayReachesAabb(originX, originY, originZ, ndx, ndy, ndz, bestDist, publicBody.worldAabb)
+      ) {
+        continue;
       }
-      if (!aabbHit) continue;
 
-      const [lx, ly, lz] = worldToBodyLocal(originX, originY, originZ, publicBody);
-      const [qx, qy, qz, qw] = publicBody.rotation;
-      const [ldx, ldy, ldz] = rotateByQuat(ndx, ndy, ndz, -qx, -qy, -qz, qw);
+      const rot = publicBody.rotation;
+      const qx = rot[0];
+      const qy = rot[1];
+      const qz = rot[2];
+      const qw = rot[3];
+      const iqx = -qx;
+      const iqy = -qy;
+      const iqz = -qz;
+
+      const pos = publicBody.position;
+      const dx0 = originX - pos[0];
+      const dy0 = originY - pos[1];
+      const dz0 = originZ - pos[2];
+      const tx0 = 2 * (iqy * dz0 - iqz * dy0);
+      const ty0 = 2 * (iqz * dx0 - iqx * dz0);
+      const tz0 = 2 * (iqx * dy0 - iqy * dx0);
+      const lx = dx0 + qw * tx0 + (iqy * tz0 - iqz * ty0);
+      const ly = dy0 + qw * ty0 + (iqz * tx0 - iqx * tz0);
+      const lz = dz0 + qw * tz0 + (iqx * ty0 - iqy * tx0);
+
+      const tx1 = 2 * (iqy * ndz - iqz * ndy);
+      const ty1 = 2 * (iqz * ndx - iqx * ndz);
+      const tz1 = 2 * (iqx * ndy - iqy * ndx);
+      const ldx = ndx + qw * tx1 + (iqy * tz1 - iqz * ty1);
+      const ldy = ndy + qw * ty1 + (iqz * tx1 - iqx * tz1);
+      const ldz = ndz + qw * tz1 + (iqx * ty1 - iqy * tx1);
 
       const dynHit = raycastVolume(publicBody.volume, lx, ly, lz, ldx, ldy, ldz, bestDist);
       if (dynHit && dynHit.distanceMeters < bestDist) {
@@ -606,16 +626,31 @@ export class SimulationWorld {
     let maxX = Number.NEGATIVE_INFINITY;
     let maxY = Number.NEGATIVE_INFINITY;
     let maxZ = Number.NEGATIVE_INFINITY;
+    const touchedBricks = this.restoreTouchedBricks;
+    touchedBricks.clear();
+    const sizeX = this.staticVolume.sizeX;
+    const sizeY = this.staticVolume.sizeY;
+    const sizeZ = this.staticVolume.sizeZ;
+    const bricksX = this.staticVolume.bricksX;
+    const bricksY = this.staticVolume.bricksY;
+    let lastBIdx = -1;
+
     for (let i = 0; i < length; i++) {
-      const x = xs[i];
-      const y = ys[i];
-      const z = zs[i];
+      const x = xs[i] | 0;
+      const y = ys[i] | 0;
+      const z = zs[i] | 0;
+      if (x < 0 || y < 0 || z < 0 || x >= sizeX || y >= sizeY || z >= sizeZ) continue;
       if (x < minX) minX = x;
       if (y < minY) minY = y;
       if (z < minZ) minZ = z;
       if (x > maxX) maxX = x;
       if (y > maxY) maxY = y;
       if (z > maxZ) maxZ = z;
+      const bIdx = (x >>> 3) + bricksX * ((y >>> 3) + bricksY * (z >>> 3));
+      if (bIdx !== lastBIdx) {
+        touchedBricks.add(bIdx);
+        lastBIdx = bIdx;
+      }
     }
     if (Number.isFinite(minX)) {
       const boundsVoxel: [number, number, number, number, number, number] = [
@@ -626,10 +661,11 @@ export class SimulationWorld {
         maxY,
         maxZ,
       ];
-      this.staticColliders.invalidateInBounds(
+      this.staticColliders.invalidateBrickIndices(
         this.staticVolume,
         this.physicsWorld,
         this.bodies.values(),
+        touchedBricks,
         boundsVoxel,
       );
       this.pendingEvents.push({
@@ -647,6 +683,7 @@ export class SimulationWorld {
     if (!rec) return false;
     this.physicsWorld.removeRigidBody(rec.rigidBody);
     this.bodies.delete(entityId);
+    this.dynamicBodiesCache = null;
     this.staticColliders.evictDirty = true;
     this.pendingEvents.push({
       type: 'body_destroyed',
@@ -698,9 +735,9 @@ export class SimulationWorld {
     maxY: number,
     maxZ: number,
   ): boolean {
-    return overlapsSolidWorldOrBodies(
+    return overlapsSolidWithBodyList(
       this.staticVolume,
-      this.bodies.values(),
+      this.getDynamicBodiesView(),
       minX,
       minY,
       minZ,
@@ -722,16 +759,7 @@ export class SimulationWorld {
     dt: number,
     options: SweptMoveOptions = {},
   ): SweptMoveResult {
-    return moveCharacterInWorld(
-      (minX, minY, minZ, maxX, maxY, maxZ) =>
-        this.overlapsSolid(minX, minY, minZ, maxX, maxY, maxZ),
-      box,
-      velX,
-      velY,
-      velZ,
-      dt,
-      options,
-    );
+    return moveCharacterInWorld(this.boundOverlapsSolid, box, velX, velY, velZ, dt, options);
   }
 
   /**
@@ -813,11 +841,13 @@ export class SimulationWorld {
     this.nextEntityId = res.nextEntityId;
     this.accumulatorSec = res.accumulatorSec;
     this.interpolationAlpha = res.interpolationAlpha;
+    this.dynamicBodiesCache = null;
   }
 
   dispose(): void {
     this.physicsWorld.free();
     this.bodies.clear();
+    this.dynamicBodiesCache = null;
     this.staticColliders.clear();
   }
 

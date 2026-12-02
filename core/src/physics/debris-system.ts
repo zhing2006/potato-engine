@@ -1,4 +1,15 @@
-import { AIR_MATERIAL_ID, INV_VOXEL_SIZE, VOXEL_SIZE_METERS } from '../constants.ts';
+import {
+  AIR_MATERIAL_ID,
+  BRICK_MASK,
+  BRICK_SHIFT,
+  BRICK_VOXEL_COUNT,
+  CELL_EMPTY,
+  CELL_SOLID,
+  decodeCellKind,
+  decodeCellValue,
+  INV_VOXEL_SIZE,
+  VOXEL_SIZE_METERS,
+} from '../constants.ts';
 import type { MicroDebrisPiece } from '../destruction/connectivity.ts';
 import type { VoxelVolume } from '../voxel/voxel-volume.ts';
 import { bodyLocalToWorld } from './body-math.ts';
@@ -13,10 +24,23 @@ export function spawnDebrisFromSamples(
   blastCenter: [number, number, number],
   speedScale: number,
 ): void {
-  for (const s of samples) {
-    if (debrisParticles.length >= maxDebrisParticles) {
-      debrisParticles.shift();
+  const sampleLen = samples.length;
+  if (sampleLen === 0 || maxDebrisParticles <= 0) return;
+
+  const startIdx = sampleLen > maxDebrisParticles ? sampleLen - maxDebrisParticles : 0;
+  const keepCount = sampleLen - startIdx;
+  const overflow = debrisParticles.length + keepCount - maxDebrisParticles;
+  if (overflow > 0) {
+    if (overflow >= debrisParticles.length) {
+      debrisParticles.length = 0;
+    } else {
+      debrisParticles.copyWithin(0, overflow);
+      debrisParticles.length -= overflow;
     }
+  }
+
+  for (let i = startIdx; i < sampleLen; i++) {
+    const s = samples[i];
     const lx = (s.voxelX + 0.5) * VOXEL_SIZE_METERS;
     const ly = (s.voxelY + 0.5) * VOXEL_SIZE_METERS;
     const lz = (s.voxelZ + 0.5) * VOXEL_SIZE_METERS;
@@ -48,20 +72,59 @@ export function spawnDebrisFromSamples(
   }
 }
 
+function isSolidVoxelFast(
+  indirection: Uint32Array,
+  pool16: Uint16Array,
+  sizeX: number,
+  sizeY: number,
+  sizeZ: number,
+  bricksX: number,
+  bricksY: number,
+  x: number,
+  y: number,
+  z: number,
+): boolean {
+  if (x < 0 || y < 0 || z < 0 || x >= sizeX || y >= sizeY || z >= sizeZ) {
+    return false;
+  }
+  const entry =
+    indirection[
+      (x >>> BRICK_SHIFT) + bricksX * ((y >>> BRICK_SHIFT) + bricksY * (z >>> BRICK_SHIFT))
+    ];
+  if (entry === CELL_EMPTY) return false;
+  if (decodeCellKind(entry) === CELL_SOLID) {
+    return decodeCellValue(entry) !== AIR_MATERIAL_ID;
+  }
+  const localIdx = (x & BRICK_MASK) | ((y & BRICK_MASK) << 3) | ((z & BRICK_MASK) << 6);
+  return pool16[decodeCellValue(entry) * BRICK_VOXEL_COUNT + localIdx] !== AIR_MATERIAL_ID;
+}
+
 export function stepDebrisParticles(
   debrisParticles: DebrisParticle[],
   staticVolume: VoxelVolume,
   dt: number,
 ): void {
-  for (let i = debrisParticles.length - 1; i >= 0; i--) {
+  const len = debrisParticles.length;
+  if (len === 0) return;
+
+  const indirection = staticVolume.indirection;
+  const pool16 = staticVolume.brickPool16;
+  const sizeX = staticVolume.sizeX;
+  const sizeY = staticVolume.sizeY;
+  const sizeZ = staticVolume.sizeZ;
+  const bricksX = staticVolume.bricksX;
+  const bricksY = staticVolume.bricksY;
+  const gravDv = 9.81 * dt;
+  let write = 0;
+
+  for (let i = 0; i < len; i++) {
     const p = debrisParticles[i];
     p.ageSec += dt;
     if (p.ageSec >= p.lifetimeSec) {
-      debrisParticles.splice(i, 1);
       continue;
     }
 
-    p.vy -= 9.81 * dt;
+    p.vy -= gravDv;
     const nx = p.x + p.vx * dt;
     const ny = p.y + p.vy * dt;
     const nz = p.z + p.vz * dt;
@@ -70,25 +133,38 @@ export function stepDebrisParticles(
     const vy = Math.floor(ny * INV_VOXEL_SIZE);
     const vz = Math.floor(nz * INV_VOXEL_SIZE);
 
-    if (staticVolume.getVoxel(vx, vy, vz) !== AIR_MATERIAL_ID) {
-      // Simple axis-wise bounce
+    if (isSolidVoxelFast(indirection, pool16, sizeX, sizeY, sizeZ, bricksX, bricksY, vx, vy, vz)) {
       if (
-        staticVolume.getVoxel(
+        isSolidVoxelFast(
+          indirection,
+          pool16,
+          sizeX,
+          sizeY,
+          sizeZ,
+          bricksX,
+          bricksY,
           vx,
           Math.floor(p.y * INV_VOXEL_SIZE),
           Math.floor(p.z * INV_VOXEL_SIZE),
-        ) !== AIR_MATERIAL_ID
+        )
       ) {
         p.vx *= -0.35;
       } else {
         p.x = nx;
       }
       if (
-        staticVolume.getVoxel(
+        isSolidVoxelFast(
+          indirection,
+          pool16,
+          sizeX,
+          sizeY,
+          sizeZ,
+          bricksX,
+          bricksY,
           Math.floor(p.x * INV_VOXEL_SIZE),
           vy,
           Math.floor(p.z * INV_VOXEL_SIZE),
-        ) !== AIR_MATERIAL_ID
+        )
       ) {
         p.vy *= -0.3;
         p.vx *= 0.7;
@@ -97,11 +173,18 @@ export function stepDebrisParticles(
         p.y = ny;
       }
       if (
-        staticVolume.getVoxel(
+        isSolidVoxelFast(
+          indirection,
+          pool16,
+          sizeX,
+          sizeY,
+          sizeZ,
+          bricksX,
+          bricksY,
           Math.floor(p.x * INV_VOXEL_SIZE),
           Math.floor(p.y * INV_VOXEL_SIZE),
           vz,
-        ) !== AIR_MATERIAL_ID
+        )
       ) {
         p.vz *= -0.35;
       } else {
@@ -112,19 +195,26 @@ export function stepDebrisParticles(
       p.y = ny;
       p.z = nz;
     }
+
+    debrisParticles[write++] = p;
   }
+
+  debrisParticles.length = write;
 }
 
 export function removeMatchingDebrisParticles(
   debrisParticles: DebrisParticle[],
   predicate: (particle: DebrisParticle) => boolean,
 ): number {
-  let removed = 0;
-  for (let i = debrisParticles.length - 1; i >= 0; i--) {
-    if (predicate(debrisParticles[i])) {
-      debrisParticles.splice(i, 1);
-      removed++;
+  const len = debrisParticles.length;
+  if (len === 0) return 0;
+  let write = 0;
+  for (let i = 0; i < len; i++) {
+    const p = debrisParticles[i];
+    if (!predicate(p)) {
+      debrisParticles[write++] = p;
     }
   }
-  return removed;
+  debrisParticles.length = write;
+  return len - write;
 }

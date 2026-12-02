@@ -14,11 +14,31 @@ import { mergeBrickOccupancyCuboids } from '../voxel/cuboid-merger.ts';
 import type { VoxelVolume } from '../voxel/voxel-volume.ts';
 import type { InternalBodyRecord } from './physics-types.ts';
 
+const BRICK_METERS = BRICK_SIZE * VOXEL_SIZE_METERS; // 0.8m
+const INV_BRICK_METERS = 1 / BRICK_METERS;
+
+const BRICK_STATE_UNKNOWN = 0;
+const BRICK_STATE_BUILT = 1;
+
 export class StaticColliderCache {
   private readonly staticBrickColliders = new Map<number, number[]>();
   private readonly brickOccupancyScratch = new Uint8Array(BRICK_VOXEL_COUNT);
+  private brickState: Uint8Array | null = null;
+  private solidBrickDesc: RAPIER.ColliderDesc | null = null;
   evictDirty = false;
   private evictionKeepBitset: Uint32Array | null = null;
+
+  private ensureBrickState(brickCount: number): Uint8Array {
+    if (!this.brickState || this.brickState.length !== brickCount) {
+      this.brickState = new Uint8Array(brickCount);
+      for (const bIdx of this.staticBrickColliders.keys()) {
+        if (bIdx >= 0 && bIdx < brickCount) {
+          this.brickState[bIdx] = BRICK_STATE_BUILT;
+        }
+      }
+    }
+    return this.brickState;
+  }
 
   get size(): number {
     return this.staticBrickColliders.size;
@@ -34,20 +54,26 @@ export class StaticColliderCache {
 
   restoreEntries(entries: ReadonlyArray<[number, number[]]>): void {
     this.staticBrickColliders.clear();
+    if (this.brickState) this.brickState.fill(BRICK_STATE_UNKNOWN);
     for (const [bIdx, handles] of entries) {
       this.staticBrickColliders.set(bIdx, [...handles]);
+      if (this.brickState && bIdx >= 0 && bIdx < this.brickState.length) {
+        this.brickState[bIdx] = BRICK_STATE_BUILT;
+      }
     }
     this.evictDirty = true;
   }
 
   clear(): void {
     this.staticBrickColliders.clear();
+    if (this.brickState) this.brickState.fill(BRICK_STATE_UNKNOWN);
     this.evictionKeepBitset = null;
     this.evictDirty = false;
   }
 
   /**
-   * Generates static Rapier cuboids ONLY for non-empty 8^3 world bricks near awake DynamicVoxelBodies.
+   * Generates static Rapier cuboids ONLY for surface-exposed non-empty 8^3 world bricks near
+   * occupied bricks of awake DynamicVoxelBodies.
    */
   syncOnDemand(
     staticVolume: VoxelVolume,
@@ -55,25 +81,43 @@ export class StaticColliderCache {
     fixedAnchorBody: RAPIER.RigidBody,
     bodies: Iterable<InternalBodyRecord>,
   ): void {
-    const brickMeters = BRICK_SIZE * VOXEL_SIZE_METERS; // 0.8m
+    const indirection = staticVolume.indirection;
+    const bricksX = staticVolume.bricksX;
+    const bricksY = staticVolume.bricksY;
+    const bricksZ = staticVolume.bricksZ;
+    let state: Uint8Array | null = null;
+
     for (const rec of bodies) {
       if (rec.rigidBody.isSleeping()) continue;
-      const [minX, minY, minZ, maxX, maxY, maxZ] = rec.publicBody.worldAabb;
+      state ??= this.ensureBrickState(indirection.length);
+      const bAabb = rec.publicBody.worldAabb;
       const pad = 0.8;
-      const bx0 = Math.max(0, Math.floor((minX - pad) / brickMeters));
-      const by0 = Math.max(0, Math.floor((minY - pad) / brickMeters));
-      const bz0 = Math.max(0, Math.floor((minZ - pad) / brickMeters));
-      const bx1 = Math.min(staticVolume.bricksX - 1, Math.floor((maxX + pad) / brickMeters));
-      const by1 = Math.min(staticVolume.bricksY - 1, Math.floor((maxY + pad) / brickMeters));
-      const bz1 = Math.min(staticVolume.bricksZ - 1, Math.floor((maxZ + pad) / brickMeters));
+      const bx0 = Math.max(0, Math.floor((bAabb[0] - pad) * INV_BRICK_METERS));
+      const by0 = Math.max(0, Math.floor((bAabb[1] - pad) * INV_BRICK_METERS));
+      const bz0 = Math.max(0, Math.floor((bAabb[2] - pad) * INV_BRICK_METERS));
+      const bx1 = Math.min(bricksX - 1, Math.floor((bAabb[3] + pad) * INV_BRICK_METERS));
+      const by1 = Math.min(bricksY - 1, Math.floor((bAabb[4] + pad) * INV_BRICK_METERS));
+      const bz1 = Math.min(bricksZ - 1, Math.floor((bAabb[5] + pad) * INV_BRICK_METERS));
 
       for (let bz = bz0; bz <= bz1; bz++) {
         for (let by = by0; by <= by1; by++) {
+          const rowBase = bricksX * (by + bricksY * bz);
           for (let bx = bx0; bx <= bx1; bx++) {
-            if (!staticVolume.isBrickNonEmpty(bx, by, bz)) continue;
-            const bIdx = staticVolume.brickIndex(bx, by, bz);
-            if (this.staticBrickColliders.has(bIdx)) continue;
-            this.buildBrickCollider(staticVolume, physicsWorld, fixedAnchorBody, bx, by, bz, bIdx);
+            const bIdx = rowBase + bx;
+            if (state[bIdx] !== BRICK_STATE_UNKNOWN) continue;
+            const entry = indirection[bIdx];
+            if (entry === CELL_EMPTY) continue;
+
+            this.buildBrickCollider(
+              staticVolume,
+              physicsWorld,
+              fixedAnchorBody,
+              bx,
+              by,
+              bz,
+              bIdx,
+              state,
+            );
           }
         }
       }
@@ -88,24 +132,27 @@ export class StaticColliderCache {
     by: number,
     bz: number,
     bIdx: number,
+    state: Uint8Array,
   ): void {
     const entry = staticVolume.indirection[bIdx];
     if (entry === CELL_EMPTY) return;
 
-    const brickMeters = BRICK_SIZE * VOXEL_SIZE_METERS;
-    const ox = bx * brickMeters;
-    const oy = by * brickMeters;
-    const oz = bz * brickMeters;
+    const ox = bx * BRICK_METERS;
+    const oy = by * BRICK_METERS;
+    const oz = bz * BRICK_METERS;
     const kind = decodeCellKind(entry);
 
     if (kind === CELL_SOLID) {
-      const half = brickMeters * 0.5;
-      const desc = RAPIER.ColliderDesc.cuboid(half, half, half)
-        .setTranslation(ox + half, oy + half, oz + half)
-        .setFriction(0.8)
-        .setRestitution(0.1);
+      const half = BRICK_METERS * 0.5;
+      let desc = this.solidBrickDesc;
+      if (!desc) {
+        desc = RAPIER.ColliderDesc.cuboid(half, half, half).setFriction(0.8).setRestitution(0.1);
+        this.solidBrickDesc = desc;
+      }
+      desc.setTranslation(ox + half, oy + half, oz + half);
       const col = physicsWorld.createCollider(desc, fixedAnchorBody);
       this.staticBrickColliders.set(bIdx, [col.handle]);
+      state[bIdx] = BRICK_STATE_BUILT;
       return;
     }
 
@@ -128,6 +175,7 @@ export class StaticColliderCache {
       handles.push(col.handle);
     }
     this.staticBrickColliders.set(bIdx, handles);
+    state[bIdx] = BRICK_STATE_BUILT;
   }
 
   evictFar(
@@ -143,8 +191,6 @@ export class StaticColliderCache {
     const keepBits = this.evictionKeepBitset;
     keepBits.fill(0);
 
-    const brickMeters = BRICK_SIZE * VOXEL_SIZE_METERS;
-    const invBrickMeters = 1 / brickMeters;
     const bricksX = staticVolume.bricksX;
     const bricksY = staticVolume.bricksY;
     const bricksZ = staticVolume.bricksZ;
@@ -155,12 +201,12 @@ export class StaticColliderCache {
 
     for (const rec of bodies) {
       const [minX, minY, minZ, maxX, maxY, maxZ] = rec.publicBody.worldAabb;
-      const bx0 = Math.max(0, Math.floor((minX - pad) * invBrickMeters));
-      const by0 = Math.max(0, Math.floor((minY - pad) * invBrickMeters));
-      const bz0 = Math.max(0, Math.floor((minZ - pad) * invBrickMeters));
-      const bx1 = Math.min(maxBx, Math.floor((maxX + pad) * invBrickMeters));
-      const by1 = Math.min(maxBy, Math.floor((maxY + pad) * invBrickMeters));
-      const bz1 = Math.min(maxBz, Math.floor((maxZ + pad) * invBrickMeters));
+      const bx0 = Math.max(0, Math.floor((minX - pad) * INV_BRICK_METERS));
+      const by0 = Math.max(0, Math.floor((minY - pad) * INV_BRICK_METERS));
+      const bz0 = Math.max(0, Math.floor((minZ - pad) * INV_BRICK_METERS));
+      const bx1 = Math.min(maxBx, Math.floor((maxX + pad) * INV_BRICK_METERS));
+      const by1 = Math.min(maxBy, Math.floor((maxY + pad) * INV_BRICK_METERS));
+      const bz1 = Math.min(maxBz, Math.floor((maxZ + pad) * INV_BRICK_METERS));
       if (bx0 > bx1 || by0 > by1 || bz0 > bz1) continue;
 
       for (let bz = bz0; bz <= bz1; bz++) {
@@ -181,7 +227,32 @@ export class StaticColliderCache {
         if (col) physicsWorld.removeCollider(col, false);
       }
       this.staticBrickColliders.delete(bIdx);
+      if (this.brickState) this.brickState[bIdx] = BRICK_STATE_UNKNOWN;
     }
+  }
+
+  invalidateBrickIndices(
+    _staticVolume: VoxelVolume,
+    physicsWorld: RAPIER.World,
+    bodies: Iterable<InternalBodyRecord>,
+    brickIndices: Iterable<number>,
+    boundsVoxel: [number, number, number, number, number, number],
+  ): void {
+    const state = this.brickState;
+    if (this.staticBrickColliders.size > 0) {
+      for (const bIdx of brickIndices) {
+        const handles = this.staticBrickColliders.get(bIdx);
+        if (handles) {
+          for (const h of handles) {
+            const col = physicsWorld.getCollider(h);
+            if (col) physicsWorld.removeCollider(col, false);
+          }
+          this.staticBrickColliders.delete(bIdx);
+          if (state) state[bIdx] = BRICK_STATE_UNKNOWN;
+        }
+      }
+    }
+    this.wakeBodiesNearBounds(bodies, boundsVoxel);
   }
 
   invalidateForPieces(
@@ -222,30 +293,44 @@ export class StaticColliderCache {
     bodies: Iterable<InternalBodyRecord>,
     boundsVoxel: [number, number, number, number, number, number],
   ): void {
-    const bx0 = Math.max(0, boundsVoxel[0] >> 3);
-    const by0 = Math.max(0, boundsVoxel[1] >> 3);
-    const bz0 = Math.max(0, boundsVoxel[2] >> 3);
-    const bx1 = Math.min(staticVolume.bricksX - 1, boundsVoxel[3] >> 3);
-    const by1 = Math.min(staticVolume.bricksY - 1, boundsVoxel[4] >> 3);
-    const bz1 = Math.min(staticVolume.bricksZ - 1, boundsVoxel[5] >> 3);
+    if (this.staticBrickColliders.size > 0) {
+      const state = this.brickState;
+      const bricksX = staticVolume.bricksX;
+      const bricksY = staticVolume.bricksY;
+      const bricksZ = staticVolume.bricksZ;
+      const bx0 = Math.max(0, boundsVoxel[0] >> 3);
+      const by0 = Math.max(0, boundsVoxel[1] >> 3);
+      const bz0 = Math.max(0, boundsVoxel[2] >> 3);
+      const bx1 = Math.min(bricksX - 1, boundsVoxel[3] >> 3);
+      const by1 = Math.min(bricksY - 1, boundsVoxel[4] >> 3);
+      const bz1 = Math.min(bricksZ - 1, boundsVoxel[5] >> 3);
 
-    for (let bz = bz0; bz <= bz1; bz++) {
-      for (let by = by0; by <= by1; by++) {
-        for (let bx = bx0; bx <= bx1; bx++) {
-          const bIdx = staticVolume.brickIndex(bx, by, bz);
-          const handles = this.staticBrickColliders.get(bIdx);
-          if (handles) {
-            for (const h of handles) {
-              const col = physicsWorld.getCollider(h);
-              if (col) physicsWorld.removeCollider(col, false);
+      for (let bz = bz0; bz <= bz1; bz++) {
+        for (let by = by0; by <= by1; by++) {
+          const rowBase = bricksX * (by + bricksY * bz);
+          for (let bx = bx0; bx <= bx1; bx++) {
+            const bIdx = rowBase + bx;
+            const handles = this.staticBrickColliders.get(bIdx);
+            if (handles) {
+              for (const h of handles) {
+                const col = physicsWorld.getCollider(h);
+                if (col) physicsWorld.removeCollider(col, false);
+              }
+              this.staticBrickColliders.delete(bIdx);
+              if (state) state[bIdx] = BRICK_STATE_UNKNOWN;
             }
-            this.staticBrickColliders.delete(bIdx);
           }
         }
       }
     }
 
-    // Wake up resting dynamic bodies within 1.0m of the modified region so unsupported objects drop immediately
+    this.wakeBodiesNearBounds(bodies, boundsVoxel);
+  }
+
+  private wakeBodiesNearBounds(
+    bodies: Iterable<InternalBodyRecord>,
+    boundsVoxel: [number, number, number, number, number, number],
+  ): void {
     const wakePad = 1.0;
     const wMinX = boundsVoxel[0] * VOXEL_SIZE_METERS - wakePad;
     const wMinY = boundsVoxel[1] * VOXEL_SIZE_METERS - wakePad;

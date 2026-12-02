@@ -1,4 +1,4 @@
-import { INV_VOXEL_SIZE } from '@potato-engine/core';
+import { INV_VOXEL_SIZE, VOXEL_SIZE_METERS } from '@potato-engine/core';
 import {
   abs,
   Break,
@@ -35,6 +35,7 @@ import { createGpuRayHelpers } from './lumen-ray-trace.ts';
 import {
   ATROUS_KERNEL_1D,
   type GiTextureSet,
+  type GuideTexturePair,
   LUMEN_PROBE_SAMPLE_CONFIG,
   type LumenPassContext,
   pow24,
@@ -94,104 +95,119 @@ export function createProbeMaskComputeFn(
           ctx.uCacheCellMeters,
         ),
       );
-      const epsPos = probePos.add(vec3(1e-4));
-      const p0F = floor(epsPos.mul(float(INV_VOXEL_SIZE)));
-      const p0x = p0F.x.toInt();
-      const p0y = p0F.y.toInt();
-      const p0z = p0F.z.toInt();
+      If(
+        probePos.x
+          .greaterThanEqual(ctx.uProbeUpdateMin.x)
+          .and(probePos.x.lessThanEqual(ctx.uProbeUpdateMax.x))
+          .and(probePos.y.greaterThanEqual(ctx.uProbeUpdateMin.y))
+          .and(probePos.y.lessThanEqual(ctx.uProbeUpdateMax.y))
+          .and(probePos.z.greaterThanEqual(ctx.uProbeUpdateMin.z))
+          .and(probePos.z.lessThanEqual(ctx.uProbeUpdateMax.z)),
+        () => {
+          const epsPos = probePos.add(vec3(1e-4));
+          const p0F = floor(epsPos.mul(float(INV_VOXEL_SIZE)));
+          const p0x = p0F.x.toInt();
+          const p0y = p0F.y.toInt();
+          const p0z = p0F.z.toInt();
 
-      const isSolid = uint(0).toVar();
-      If(isOpaqueMat(sampleVoxel(p0x, p0y, p0z)), () => {
-        isSolid.assign(uint(1));
-      }).Else(() => {
-        If(isDynamicPointOccupied(epsPos).notEqual(uint(0)), () => {
-          isSolid.assign(uint(1));
-        });
-      });
+          const isSolid = uint(0).toVar();
+          If(isOpaqueMat(sampleVoxel(p0x, p0y, p0z)), () => {
+            isSolid.assign(uint(1));
+          }).Else(() => {
+            If(isDynamicPointOccupied(epsPos).notEqual(uint(0)), () => {
+              isSolid.assign(uint(1));
+            });
+          });
 
-      If(isSolid.notEqual(uint(0)), () => {
-        cacheNode.element(idx).assign(vec4(0.0, 0.0, 0.0, 0.0));
-      }).Else(() => {
-        const passMask = uint(0).toVar();
-        const dynCount = ctx.uDynamicObbCount.toInt();
+          If(isSolid.notEqual(uint(0)), () => {
+            cacheNode.element(idx).assign(vec4(0.0, 0.0, 0.0, 0.0));
+          }).Else(() => {
+            const passMask = uint(0).toVar();
+            const dynCount = ctx.uDynamicObbCount.toInt();
 
-        Loop(6, ({ i: dirIdx }) => {
-          const dIdx = int(dirIdx);
-          const dx = select(
-            dIdx.equal(int(0)),
-            int(1),
-            select(dIdx.equal(int(1)), int(-1), int(0)),
-          );
-          const dy = select(
-            dIdx.equal(int(2)),
-            int(1),
-            select(dIdx.equal(int(3)), int(-1), int(0)),
-          );
-          const dz = select(
-            dIdx.equal(int(4)),
-            int(1),
-            select(dIdx.equal(int(5)), int(-1), int(0)),
-          );
-
-          const npx = px.toInt().add(dx);
-          const npy = py.toInt().add(dy);
-          const npz = pz.toInt().add(dz);
-
-          If(
-            npx
-              .greaterThanEqual(int(0))
-              .and(npy.greaterThanEqual(int(0)))
-              .and(npz.greaterThanEqual(int(0)))
-              .and(npx.lessThan(nxI))
-              .and(npy.lessThan(nyI))
-              .and(npz.lessThan(nzI)),
-            () => {
-              const dirF = vec3(dx.toFloat(), dy.toFloat(), dz.toFloat());
-              const neighborEpsPos = probePos.add(dirF.mul(ctx.uCacheCellMeters)).add(vec3(1e-4));
-              const p1F = floor(neighborEpsPos.mul(float(INV_VOXEL_SIZE)));
-              const p1x = p1F.x.toInt();
-              const p1y = p1F.y.toInt();
-              const p1z = p1F.z.toInt();
-
-              const numSteps = select(
-                dx.notEqual(int(0)),
-                dx.mul(p1x.sub(p0x)),
-                select(dy.notEqual(int(0)), dy.mul(p1y.sub(p0y)), dz.mul(p1z.sub(p0z))),
+            Loop(6, ({ i: dirIdx }) => {
+              const dIdx = int(dirIdx);
+              const dx = select(
+                dIdx.equal(int(0)),
+                int(1),
+                select(dIdx.equal(int(1)), int(-1), int(0)),
+              );
+              const dy = select(
+                dIdx.equal(int(2)),
+                int(1),
+                select(dIdx.equal(int(3)), int(-1), int(0)),
+              );
+              const dz = select(
+                dIdx.equal(int(4)),
+                int(1),
+                select(dIdx.equal(int(5)), int(-1), int(0)),
               );
 
-              const edgeClear = uint(1).toVar();
-              Loop(numSteps, ({ i: stepI }) => {
-                const st = int(stepI).add(int(1));
-                const mat = sampleVoxel(
-                  p0x.add(dx.mul(st)),
-                  p0y.add(dy.mul(st)),
-                  p0z.add(dz.mul(st)),
-                );
-                If(isOpaqueMat(mat), () => {
-                  edgeClear.assign(uint(0));
-                  Break();
-                });
-              });
+              const npx = px.toInt().add(dx);
+              const npy = py.toInt().add(dy);
+              const npz = pz.toInt().add(dz);
 
-              If(edgeClear.equal(uint(1)).and(dynCount.greaterThan(int(0))), () => {
-                edgeClear.assign(traceDynamicVisibilitySegment(epsPos, dirF, ctx.uCacheCellMeters));
-              });
+              If(
+                npx
+                  .greaterThanEqual(int(0))
+                  .and(npy.greaterThanEqual(int(0)))
+                  .and(npz.greaterThanEqual(int(0)))
+                  .and(npx.lessThan(nxI))
+                  .and(npy.lessThan(nyI))
+                  .and(npz.lessThan(nzI)),
+                () => {
+                  const dirF = vec3(dx.toFloat(), dy.toFloat(), dz.toFloat());
+                  const neighborEpsPos = probePos
+                    .add(dirF.mul(ctx.uCacheCellMeters))
+                    .add(vec3(1e-4));
+                  const p1F = floor(neighborEpsPos.mul(float(INV_VOXEL_SIZE)));
+                  const p1x = p1F.x.toInt();
+                  const p1y = p1F.y.toInt();
+                  const p1z = p1F.z.toInt();
 
-              If(edgeClear.equal(uint(1)), () => {
-                passMask.bitOrAssign(uint(1).shiftLeft(dIdx.toUint()));
-              });
-            },
-          );
-        });
+                  const numSteps = select(
+                    dx.notEqual(int(0)),
+                    dx.mul(p1x.sub(p0x)),
+                    select(dy.notEqual(int(0)), dy.mul(p1y.sub(p0y)), dz.mul(p1z.sub(p0z))),
+                  );
 
-        const cur = cacheNode.element(idx);
-        const noHistory = cur.w.lessThan(0.5).or(cur.w.greaterThanEqual(64.5));
-        If(noHistory, () => {
-          cacheNode.element(idx).assign(vec4(0.0, 0.0, 0.0, passMask.toFloat().add(65.0)));
-        }).Else(() => {
-          cacheNode.element(idx).assign(vec4(cur.xyz, passMask.toFloat().add(1.0)));
-        });
-      });
+                  const edgeClear = uint(1).toVar();
+                  Loop(numSteps, ({ i: stepI }) => {
+                    const st = int(stepI).add(int(1));
+                    const mat = sampleVoxel(
+                      p0x.add(dx.mul(st)),
+                      p0y.add(dy.mul(st)),
+                      p0z.add(dz.mul(st)),
+                    );
+                    If(isOpaqueMat(mat), () => {
+                      edgeClear.assign(uint(0));
+                      Break();
+                    });
+                  });
+
+                  If(edgeClear.equal(uint(1)).and(dynCount.greaterThan(int(0))), () => {
+                    edgeClear.assign(
+                      traceDynamicVisibilitySegment(epsPos, dirF, ctx.uCacheCellMeters),
+                    );
+                  });
+
+                  If(edgeClear.equal(uint(1)), () => {
+                    passMask.bitOrAssign(uint(1).shiftLeft(dIdx.toUint()));
+                  });
+                },
+              );
+            });
+
+            const cur = cacheNode.element(idx);
+            const noHistory = cur.w.lessThan(0.5).or(cur.w.greaterThanEqual(64.5));
+            If(noHistory, () => {
+              cacheNode.element(idx).assign(vec4(0.0, 0.0, 0.0, passMask.toFloat().add(65.0)));
+            }).Else(() => {
+              cacheNode.element(idx).assign(vec4(cur.xyz, passMask.toFloat().add(1.0)));
+            });
+          });
+        },
+      );
     });
   });
 }
@@ -201,129 +217,177 @@ export function createForegroundProbeSampleComputeFn(
   cacheReadNode: StorageBufferNode<'vec4'>,
   targetWriteNode: StorageBufferNode<'vec4'>,
 ) {
-  const { sampleProbeCache } = createGpuRayHelpers(ctx, cacheReadNode);
+  const { sampleProbeCache, traceVisibilityRay } = createGpuRayHelpers(ctx, cacheReadNode);
   return Fn(() => {
-    // One thread looks the anchor up in the live GPU cache
+    // One thread looks up indirect irradiance and traces direct sun visibility on GPU (zero CPU raycast)
     const irr = sampleProbeCache(ctx.uFgAnchor, vec3(0.0), LUMEN_PROBE_SAMPLE_CONFIG);
     targetWriteNode.element(uint(0)).assign(vec4(irr, float(1.0)));
+
+    // If the anchor is outside the static voxel world (e.g. free-fly camera), advance the sun ray to the
+    // world-box entry face so walls and colored glass inside the map still shadow or tint the foreground.
+    const worldMax = ctx.uWorldVoxDims.mul(float(VOXEL_SIZE_METERS));
+    const safeSunDir = vec3(
+      select(
+        abs(ctx.uSunDir.x).lessThan(float(1e-5)),
+        select(ctx.uSunDir.x.greaterThanEqual(0.0), float(1e-5), float(-1e-5)),
+        ctx.uSunDir.x,
+      ),
+      select(
+        abs(ctx.uSunDir.y).lessThan(float(1e-5)),
+        select(ctx.uSunDir.y.greaterThanEqual(0.0), float(1e-5), float(-1e-5)),
+        ctx.uSunDir.y,
+      ),
+      select(
+        abs(ctx.uSunDir.z).lessThan(float(1e-5)),
+        select(ctx.uSunDir.z.greaterThanEqual(0.0), float(1e-5), float(-1e-5)),
+        ctx.uSunDir.z,
+      ),
+    );
+    const invSunDir = vec3(1.0).div(safeSunDir);
+    const t0 = vec3(0.0).sub(ctx.uFgAnchor).mul(invSunDir);
+    const t1 = worldMax.sub(ctx.uFgAnchor).mul(invSunDir);
+    const tMinV = min(t0, t1);
+    const tMaxV = max(t0, t1);
+    const tEnter = max(max(tMinV.x, tMinV.y), tMinV.z);
+    const tExit = min(min(tMaxV.x, tMaxV.y), tMaxV.z);
+    const tAdvance = select(
+      tEnter.greaterThan(0.0).and(tEnter.lessThan(tExit)).and(tEnter.lessThan(140.0)),
+      tEnter,
+      float(0.0),
+    );
+    const sunOrigin = ctx.uFgAnchor.add(ctx.uSunDir.mul(tAdvance));
+    const sunMaxDist = max(float(0.0), float(140.0).sub(tAdvance));
+
+    // 140m / 0.1m * sqrt(3) ~= 2425 worst-case 3D DDA steps; guarantees a 1-thread foreground sun ray
+    // grazing along mixed-brick walls never runs out of steps and falsely snaps the viewmodel into shadow.
+    const sunVis = traceVisibilityRay(sunOrigin, ctx.uSunDir, sunMaxDist, 2432);
+    const directSun = select(
+      sunVis.clear.equal(uint(1)),
+      ctx.uSunColor.mul(sunVis.transmittance).mul(0.48),
+      vec3(0.0),
+    );
+    targetWriteNode.element(uint(1)).assign(vec4(directSun, float(1.0)));
   });
 }
 
 /**
  * Compute Pass 1: World-Space Radiance Cache Multi-Bounce Updater.
+ * Uses 3D [4, 4, 4] workgroup tiling (each thread owns 4 adjacent X probes -> 16x4x4 coherent 3D block per workgroup)
+ * and unrolls the inactive slice copies so the active probe raytracer runs outside any outer dynamic loop.
  */
 export function createWorldCacheComputeFn(
   ctx: LumenPassContext,
   cacheReadNode: StorageBufferNode<'vec4'>,
   cacheWriteNode: StorageBufferNode<'vec4'>,
-  totalProbes: number,
 ) {
   const { sampleOneLocalLight, sampleProbeCache, traceRay, traceVisibilityRay } =
     createGpuRayHelpers(ctx, cacheReadNode);
   const sceneEmission = createSceneEmission(ctx);
 
   return Fn(() => {
-    const baseGroup = instanceIndex.mul(uint(4));
-    const activeSlice = ctx.uFrameIndex.toUint().bitAnd(uint(3));
+    const nx = ctx.uCacheDims.x.toUint();
+    const ny = ctx.uCacheDims.y.toUint();
+    const nz = ctx.uCacheDims.z.toUint();
+    const gx = globalId.x;
+    const py = globalId.y;
+    const pz = globalId.z;
+    const pxBase = gx.mul(uint(4));
 
-    Loop(4, ({ i }) => {
-      const idx = baseGroup.add(uint(i));
-      If(idx.lessThan(uint(totalProbes)), () => {
+    If(pxBase.lessThan(nx).and(py.lessThan(ny)).and(pz.lessThan(nz)), () => {
+      const activeSlice = ctx.uFrameIndex.toUint().sub(py).sub(pz).bitAnd(uint(3));
+      const rowBase = nx.mul(py.add(ny.mul(pz)));
+
+      for (let s = 0; s < 4; s++) {
+        const pxS = pxBase.add(uint(s));
+        If(uint(s).notEqual(activeSlice).and(pxS.lessThan(nx)), () => {
+          const idxS = rowBase.add(pxS);
+          cacheWriteNode.element(idxS).assign(cacheReadNode.element(idxS));
+        });
+      }
+
+      const px = pxBase.add(activeSlice);
+      If(px.lessThan(nx), () => {
+        const idx = rowBase.add(px);
         const prevVal = cacheReadNode.element(idx);
 
-        If(uint(i).notEqual(activeSlice), () => {
-          cacheWriteNode.element(idx).assign(prevVal);
+        If(prevVal.w.lessThan(0.5), () => {
+          cacheWriteNode.element(idx).assign(vec4(0.0, 0.0, 0.0, 0.0));
         }).Else(() => {
-          If(prevVal.w.lessThan(0.5), () => {
-            cacheWriteNode.element(idx).assign(vec4(0.0, 0.0, 0.0, 0.0));
-          }).Else(() => {
-            const nx = ctx.uCacheDims.x.toUint();
-            const ny = ctx.uCacheDims.y.toUint();
-            const px = idx.mod(nx);
-            const rem = idx.div(nx);
-            const py = rem.mod(ny);
-            const pz = rem.div(ny);
+          const probePos = ctx.uCacheOrigin.add(
+            vec3(px.toFloat().add(0.5), py.toFloat().add(0.5), pz.toFloat().add(0.5)).mul(
+              ctx.uCacheCellMeters,
+            ),
+          );
 
-            const probePos = ctx.uCacheOrigin.add(
-              vec3(px.toFloat().add(0.5), py.toFloat().add(0.5), pz.toFloat().add(0.5)).mul(
-                ctx.uCacheCellMeters,
-              ),
-            );
+          const accumRadiance = vec3(0.0).toVar();
+          const rayCount = 8;
+          const goldenAngle = float(2.39996323);
+          // Low-discrepancy R2 temporal rotation
+          const frameMod = fract(ctx.uFrameIndex.mul(0.2763932));
+          const probeJitter = fract(
+            px
+              .toFloat()
+              .mul(0.75487766)
+              .add(py.toFloat().mul(0.56984029))
+              .add(pz.toFloat().mul(0.4301597)),
+          );
+          const rotPhase = fract(frameMod.add(probeJitter)).mul(6.2831853);
 
-            const accumRadiance = vec3(0.0).toVar();
-            const rayCount = 8;
-            const goldenAngle = float(2.39996323);
-            // Low-discrepancy R2 temporal rotation
-            const frameMod = fract(ctx.uFrameIndex.mul(0.2763932));
-            const probeJitter = fract(
-              px
-                .toFloat()
-                .mul(0.75487766)
-                .add(py.toFloat().mul(0.56984029))
-                .add(pz.toFloat().mul(0.4301597)),
-            );
-            const rotPhase = fract(frameMod.add(probeJitter)).mul(6.2831853);
+          Loop(rayCount, ({ i: rIdx }) => {
+            const fi = float(rIdx).add(0.5).div(float(rayCount));
+            const zCos = float(1.0).sub(fi.mul(2.0));
+            const rSin = sqrt(max(float(0.0), float(1.0).sub(zCos.mul(zCos))));
+            const theta = float(rIdx).mul(goldenAngle).add(rotPhase);
+            const dir = vec3(cos(theta).mul(rSin), zCos, sin(theta).mul(rSin));
 
-            Loop(rayCount, ({ i: rIdx }) => {
-              const fi = float(rIdx).add(0.5).div(float(rayCount));
-              const zCos = float(1.0).sub(fi.mul(2.0));
-              const rSin = sqrt(max(float(0.0), float(1.0).sub(zCos.mul(zCos))));
-              const theta = float(rIdx).mul(goldenAngle).add(rotPhase);
-              const dir = vec3(cos(theta).mul(rSin), zCos, sin(theta).mul(rSin));
-
-              const hit = traceRay(probePos, dir, float(40.0), 180);
-              If(hit.hitMat.equal(uint(0)), () => {
-                If(hit.escapedSky.equal(uint(1)), () => {
-                  accumRadiance.addAssign(ctx.sky.probeLookup(dir).mul(hit.transmittance));
-                });
-              }).Else(() => {
-                const mat0 = ctx.materialProp(hit.hitMat, 0);
-                const mat1 = ctx.materialProp(hit.hitMat, 1);
-                const albedo = select(
-                  hit.hitDynAlbedo.x.greaterThanEqual(0.0),
-                  hit.hitDynAlbedo,
-                  mat0.xyz,
-                );
-                const emissive = sceneEmission(hit.hitMat, mat1);
-                const hitSurface = probePos.add(dir.mul(hit.hitDist));
-                const hitPos = hitSurface.add(hit.hitNormal.mul(0.08));
-
-                const nDotS = max(float(0.0), dot(hit.hitNormal, ctx.uSunDir));
-                const directLit = vec3(0.0).toVar();
-                If(nDotS.greaterThan(0.01), () => {
-                  const sunVis = traceVisibilityRay(hitPos, ctx.uSunDir, float(72.0), 160);
-                  If(sunVis.clear.equal(uint(1)), () => {
-                    directLit.assign(ctx.uSunColor.mul(nDotS).mul(sunVis.transmittance));
-                  });
-                });
-                directLit.addAssign(
-                  sampleOneLocalLight(
-                    { position: hitSurface, normal: hit.hitNormal, shadowOrigin: hitPos },
-                    localLightPickNoise(idx.mul(uint(rayCount)).add(uint(rIdx)), ctx.uFrameIndex),
-                    LOCAL_LIGHT_GI_SHADOW_STEPS,
-                  ),
-                );
-
-                const prevBounce = sampleProbeCache(
-                  hitPos,
-                  hit.hitNormal,
-                  LUMEN_PROBE_SAMPLE_CONFIG,
-                );
-                const surfaceRad = emissive.add(albedo.mul(directLit.add(prevBounce.mul(0.82))));
-                accumRadiance.addAssign(surfaceRad.mul(hit.transmittance));
+            const hit = traceRay(probePos, dir, float(40.0), 180);
+            If(hit.hitMat.equal(uint(0)), () => {
+              If(hit.escapedSky.equal(uint(1)), () => {
+                accumRadiance.addAssign(ctx.sky.probeLookup(dir).mul(hit.transmittance));
               });
-            });
+            }).Else(() => {
+              const mat0 = ctx.materialProp(hit.hitMat, 0);
+              const mat1 = ctx.materialProp(hit.hitMat, 1);
+              const albedo = select(
+                hit.hitDynAlbedo.x.greaterThanEqual(0.0),
+                hit.hitDynAlbedo,
+                mat0.xyz,
+              );
+              const emissive = sceneEmission(hit.hitMat, mat1);
+              const hitSurface = probePos.add(dir.mul(hit.hitDist));
+              const hitPos = hitSurface.add(hit.hitNormal.mul(0.08));
 
-            const newIrradiance = min(accumRadiance.div(float(rayCount)), vec3(8.0));
-            const hasHistory = prevVal.w.lessThan(64.5);
-            const blended = select(
-              hasHistory,
-              mix(prevVal.xyz, newIrradiance, ctx.uCacheBlendAlpha),
-              newIrradiance,
-            );
-            const outW = select(hasHistory, prevVal.w, prevVal.w.sub(64.0));
-            cacheWriteNode.element(idx).assign(vec4(blended, outW));
+              const nDotS = max(float(0.0), dot(hit.hitNormal, ctx.uSunDir));
+              const directLit = vec3(0.0).toVar();
+              If(nDotS.greaterThan(0.01), () => {
+                const sunVis = traceVisibilityRay(hitPos, ctx.uSunDir, float(72.0), 160);
+                If(sunVis.clear.equal(uint(1)), () => {
+                  directLit.assign(ctx.uSunColor.mul(nDotS).mul(sunVis.transmittance));
+                });
+              });
+              directLit.addAssign(
+                sampleOneLocalLight(
+                  { position: hitSurface, normal: hit.hitNormal, shadowOrigin: hitPos },
+                  localLightPickNoise(idx.mul(uint(rayCount)).add(uint(rIdx)), ctx.uFrameIndex),
+                  LOCAL_LIGHT_GI_SHADOW_STEPS,
+                ),
+              );
+
+              const prevBounce = sampleProbeCache(hitPos, hit.hitNormal, LUMEN_PROBE_SAMPLE_CONFIG);
+              const surfaceRad = emissive.add(albedo.mul(directLit.add(prevBounce.mul(0.82))));
+              accumRadiance.addAssign(surfaceRad.mul(hit.transmittance));
+            });
           });
+
+          const newIrradiance = min(accumRadiance.div(float(rayCount)), vec3(8.0));
+          const hasHistory = prevVal.w.lessThan(64.5);
+          const blended = select(
+            hasHistory,
+            mix(prevVal.xyz, newIrradiance, ctx.uCacheBlendAlpha),
+            newIrradiance,
+          );
+          const outW = select(hasHistory, prevVal.w, prevVal.w.sub(64.0));
+          cacheWriteNode.element(idx).assign(vec4(blended, outW));
         });
       });
     });
@@ -340,6 +404,8 @@ export function createWorldCacheComputeFn(
 export function createScreenGiComputeFn(
   ctx: LumenPassContext,
   cacheReadNode: StorageBufferNode<'vec4'>,
+  curGuide: GuideTexturePair,
+  prevGuide: GuideTexturePair,
   history: GiTextureSet,
   write: GiTextureSet,
 ) {
@@ -347,12 +413,11 @@ export function createScreenGiComputeFn(
     createGpuRayHelpers(ctx, cacheReadNode);
   const sceneEmission = createSceneEmission(ctx);
 
-  const gAlbedoTex = ctx.gbuffer.textures[0];
-  const gNormalTex = ctx.gbuffer.textures[1];
-  const gWorldRelTex = ctx.gbuffer.textures[2];
   const gVelocityTex = ctx.gbuffer.textures[3];
-  const prevWorldPosTex = ctx.prevWorldPosTex;
-  const prevNormalTex = ctx.prevNormalTex;
+  const curRelPosTex = curGuide.worldPos;
+  const curNormalTex = curGuide.normal;
+  const prevRelPosTex = prevGuide.worldPos;
+  const prevNormalTex = prevGuide.normal;
 
   return Fn(() => {
     const giW = ctx.uGiSize.x.toUint();
@@ -361,18 +426,13 @@ export function createScreenGiComputeFn(
     const py = globalId.y;
 
     If(px.lessThan(giW).and(py.lessThan(giH)), () => {
-      const fullCoord = ivec2(px.mul(uint(2)).toInt(), py.mul(uint(2)).toInt());
-      const albSample = textureLoad(gAlbedoTex, fullCoord);
-      const relSample = textureLoad(gWorldRelTex, fullCoord);
+      const giCoord = ivec2(px.toInt(), py.toInt());
+      const relSample = textureLoad(curRelPosTex, giCoord);
 
-      If(albSample.w.lessThan(0.05), () => {
+      If(relSample.w.lessThan(0.5), () => {
         textureStore(write.total, uvec2(px, py), vec4(0.0)).toWriteOnly();
-        textureStore(write.sky, uvec2(px, py), vec4(0.0)).toWriteOnly();
-        textureStore(write.sceneDir, uvec2(px, py), vec4(0.0)).toWriteOnly();
-        textureStore(write.skyDir, uvec2(px, py), vec4(0.0)).toWriteOnly();
       }).Else(() => {
-        const normSample = textureLoad(gNormalTex, fullCoord);
-        const worldNormal = normalize(normSample.xyz.mul(2.0).sub(1.0));
+        const worldNormal = textureLoad(curNormalTex, giCoord).xyz;
         const worldPos = relSample.xyz.add(ctx.uCameraPos);
         const rayOrigin = worldPos.add(worldNormal.mul(0.065));
 
@@ -568,6 +628,7 @@ export function createScreenGiComputeFn(
         const rawLumaSq = rawLuma.mul(rawLuma);
 
         // Exact Sub-Pixel 2x2 Bilinear Motion-Vector Reprojection with Plane-Distance & Normal Disocclusion Check
+        const fullCoord = ivec2(px.mul(uint(2)).toInt(), py.mul(uint(2)).toInt());
         const vel = textureLoad(gVelocityTex, fullCoord).xy;
         const fullPixX = px.mul(uint(2)).toFloat().add(0.5);
         const fullPixY = py.mul(uint(2)).toFloat().add(0.5);
@@ -617,12 +678,15 @@ export function createScreenGiComputeFn(
             const sumMom2 = float(0.0).toVar();
             const sumW = float(0.0).toVar();
 
+            const prevCamDelta = ctx.uPrevCameraPos.sub(ctx.uCameraPos);
             const evalTap = (txF: Node<'float'>, tyF: Node<'float'>, biW: Node<'float'>) => {
               const tc = ivec2(txF.toInt(), tyF.toInt());
-              const pPos = textureLoad(prevWorldPosTex, tc);
-              const pNorm = textureLoad(prevNormalTex, tc);
-              If(pPos.w.greaterThan(0.5), () => {
-                const planeErr = abs(dot(worldNormal, pPos.xyz.sub(worldPos)));
+              const pRel = textureLoad(prevRelPosTex, tc);
+              If(pRel.w.greaterThan(0.5), () => {
+                const pNorm = textureLoad(prevNormalTex, tc);
+                const planeErr = abs(
+                  dot(worldNormal, pRel.xyz.add(prevCamDelta).sub(relSample.xyz)),
+                );
                 const normDot = dot(worldNormal, pNorm.xyz);
                 If(planeErr.lessThan(0.18).and(normDot.greaterThan(0.85)), () => {
                   const hSample = textureLoad(history.total, tc);
@@ -683,15 +747,17 @@ export function createScreenGiComputeFn(
 }
 
 /**
- * Copies this frame's half-resolution world position and normal over last frame's, which the temporal passes
- * of the next frame validate their history against. Runs after every pass that reads last frame's.
+ * Downsamples this frame's half-resolution camera-relative position and unit world normal before ScreenGI.
+ * ScreenGI, all SVGF A-Trous passes, and the Composite upsampler read this contiguous half-res pair directly
+ * instead of repeating stride-2 full-res G-Buffer loads and normalizations, while next frame's ScreenGI reads it
+ * as `prevGuide` via ping-pong swap.
  */
-export function createGuideHistoryComputeFn(ctx: LumenPassContext) {
+export function createGuideHistoryComputeFn(ctx: LumenPassContext, writeGuide: GuideTexturePair) {
   const gAlbedoTex = ctx.gbuffer.textures[0];
   const gNormalTex = ctx.gbuffer.textures[1];
   const gWorldRelTex = ctx.gbuffer.textures[2];
-  const worldPosWriteTex = ctx.prevWorldPosTex;
-  const normalWriteTex = ctx.prevNormalTex;
+  const worldPosWriteTex = writeGuide.worldPos;
+  const normalWriteTex = writeGuide.normal;
 
   return Fn(() => {
     const px = globalId.x;
@@ -703,7 +769,7 @@ export function createGuideHistoryComputeFn(ctx: LumenPassContext) {
       const normalOut = vec4(0.0, 1.0, 0.0, 0.0).toVar();
       If(textureLoad(gAlbedoTex, fullCoord).w.greaterThanEqual(0.05), () => {
         const worldNormal = normalize(textureLoad(gNormalTex, fullCoord).xyz.mul(2.0).sub(1.0));
-        worldPosOut.assign(vec4(textureLoad(gWorldRelTex, fullCoord).xyz.add(ctx.uCameraPos), 1.0));
+        worldPosOut.assign(vec4(textureLoad(gWorldRelTex, fullCoord).xyz, 1.0));
         normalOut.assign(vec4(worldNormal, 1.0));
       });
       textureStore(worldPosWriteTex, uvec2(px, py), worldPosOut).toWriteOnly();
@@ -721,14 +787,15 @@ export function createGuideHistoryComputeFn(ctx: LumenPassContext) {
  */
 export function createAtrousComputeFn(
   ctx: LumenPassContext,
+  curGuide: GuideTexturePair,
   input: GiTextureSet,
   output: GiTextureSet,
   stepSize: number,
   fromHistory = false,
+  isLastPass = false,
 ) {
-  const gAlbedoTex = ctx.gbuffer.textures[0];
-  const gNormalTex = ctx.gbuffer.textures[1];
-  const gWorldRelTex = ctx.gbuffer.textures[2];
+  const guideRelPosTex = curGuide.worldPos;
+  const guideNormalTex = curGuide.normal;
 
   return Fn(() => {
     const giW = ctx.uGiSize.x.toUint();
@@ -738,19 +805,20 @@ export function createAtrousComputeFn(
 
     If(px.lessThan(giW).and(py.lessThan(giH)), () => {
       const centerGiCoord = ivec2(px.toInt(), py.toInt());
-      const centerFullCoord = ivec2(px.mul(uint(2)).toInt(), py.mul(uint(2)).toInt());
-      const cAlb = textureLoad(gAlbedoTex, centerFullCoord);
+      const cRelSample = textureLoad(guideRelPosTex, centerGiCoord);
 
-      If(cAlb.w.lessThan(0.05), () => {
-        textureStore(output.total, uvec2(px, py), vec4(0.0)).toWriteOnly();
-        textureStore(output.sky, uvec2(px, py), vec4(0.0)).toWriteOnly();
-        textureStore(output.sceneDir, uvec2(px, py), vec4(0.0)).toWriteOnly();
-        textureStore(output.skyDir, uvec2(px, py), vec4(0.0)).toWriteOnly();
+      If(cRelSample.w.lessThan(0.5), () => {
+        if (isLastPass) {
+          textureStore(output.total, uvec2(px, py), vec4(0.0)).toWriteOnly();
+          textureStore(output.sky, uvec2(px, py), vec4(0.0)).toWriteOnly();
+          textureStore(output.sceneDir, uvec2(px, py), vec4(0.0)).toWriteOnly();
+          textureStore(output.skyDir, uvec2(px, py), vec4(0.0)).toWriteOnly();
+        }
       }).Else(() => {
         const cGiSample = textureLoad(input.total, centerGiCoord);
         const cSkyDirSample = textureLoad(input.skyDir, centerGiCoord);
-        const cRelPos = textureLoad(gWorldRelTex, centerFullCoord).xyz;
-        const cNorm = normalize(textureLoad(gNormalTex, centerFullCoord).xyz.mul(2.0).sub(1.0));
+        const cRelPos = cRelSample.xyz;
+        const cNorm = textureLoad(guideNormalTex, centerGiCoord).xyz;
         const cVar = fromHistory ? cSkyDirSample.w : cGiSample.w;
         const cLuma = dot(cGiSample.xyz, vec3(0.2126, 0.7152, 0.0722));
 
@@ -798,37 +866,37 @@ export function createAtrousComputeFn(
                 .and(rawTy.greaterThanEqual(0.0))
                 .and(rawTy.lessThanEqual(maxGiYF)),
               () => {
-                const txGi = rawTx.toInt();
-                const tyGi = rawTy.toInt();
-                const tapFull = ivec2(txGi.mul(int(2)), tyGi.mul(int(2)));
-                const tAlb = textureLoad(gAlbedoTex, tapFull);
+                const tapGiCoord = ivec2(rawTx.toInt(), rawTy.toInt());
+                const tRelSample = textureLoad(guideRelPosTex, tapGiCoord);
 
-                If(tAlb.w.greaterThan(0.05), () => {
-                  const tapGiCoord = ivec2(txGi, tyGi);
-                  const tRelPos = textureLoad(gWorldRelTex, tapFull).xyz;
-                  const tNorm = normalize(textureLoad(gNormalTex, tapFull).xyz.mul(2.0).sub(1.0));
-                  const tGi = textureLoad(input.total, tapGiCoord);
-                  const tSkyDir = textureLoad(input.skyDir, tapGiCoord);
-                  const tVar = fromHistory ? tSkyDir.w : tGi.w;
+                If(tRelSample.w.greaterThan(0.5), () => {
+                  const tNorm = textureLoad(guideNormalTex, tapGiCoord).xyz;
+                  const nDot = dot(cNorm, tNorm);
+                  const planeDist = abs(dot(cNorm, tRelSample.xyz.sub(cRelPos)));
 
-                  // True Plane-Distance metric: 0.0 everywhere across flat walls & floors at any grazing angle
-                  const planeDist = abs(dot(cNorm, tRelPos.sub(cRelPos)));
-                  const wPlane = float(1.0).div(
-                    float(1.0).add(planeDist.mul(planeDist).mul(220.0)),
-                  );
-                  const wNorm = pow24(max(float(0.0), dot(cNorm, tNorm)));
+                  If(nDot.greaterThan(0.45).and(planeDist.lessThan(1.0)), () => {
+                    const tGi = textureLoad(input.total, tapGiCoord);
+                    const tSkyDir = textureLoad(input.skyDir, tapGiCoord);
+                    const tVar = fromHistory ? tSkyDir.w : tGi.w;
 
-                  const tLuma = dot(tGi.xyz, vec3(0.2126, 0.7152, 0.0722));
-                  const lumaRatio = abs(tLuma.sub(cLuma)).div(lumaDenom);
-                  const wLuma = float(1.0).div(float(1.0).add(lumaRatio.mul(lumaRatio)));
+                    // True Plane-Distance metric: 0.0 everywhere across flat walls & floors at any grazing angle
+                    const wPlane = float(1.0).div(
+                      float(1.0).add(planeDist.mul(planeDist).mul(220.0)),
+                    );
+                    const wNorm = pow24(max(float(0.0), nDot));
 
-                  const w = float(kw).mul(wPlane).mul(wNorm).mul(wLuma);
-                  sumIrr.addAssign(tGi.xyz.mul(w));
-                  sumSky.addAssign(textureLoad(input.sky, tapGiCoord).mul(w));
-                  sumSceneDir.addAssign(textureLoad(input.sceneDir, tapGiCoord).xyz.mul(w));
-                  sumSkyDir.addAssign(tSkyDir.xyz.mul(w));
-                  sumW.addAssign(w);
-                  sumVarW2.addAssign(tVar.mul(w).mul(w));
+                    const tLuma = dot(tGi.xyz, vec3(0.2126, 0.7152, 0.0722));
+                    const lumaRatio = abs(tLuma.sub(cLuma)).div(lumaDenom);
+                    const wLuma = float(1.0).div(float(1.0).add(lumaRatio.mul(lumaRatio)));
+
+                    const w = float(kw).mul(wPlane).mul(wNorm).mul(wLuma);
+                    sumIrr.addAssign(tGi.xyz.mul(w));
+                    sumSky.addAssign(textureLoad(input.sky, tapGiCoord).mul(w));
+                    sumSceneDir.addAssign(textureLoad(input.sceneDir, tapGiCoord).xyz.mul(w));
+                    sumSkyDir.addAssign(tSkyDir.xyz.mul(w));
+                    sumW.addAssign(w);
+                    sumVarW2.addAssign(tVar.mul(w).mul(w));
+                  });
                 });
               },
             );

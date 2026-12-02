@@ -52,7 +52,7 @@ function addMeshGBufferDemo(engine: EngineRenderer): void {
   map.colorSpace = SRGBColorSpace;
   map.wrapS = RepeatWrapping;
   map.wrapT = RepeatWrapping;
-  const material = LumenGiPipeline.createMeshGBufferMaterial({ map });
+  const material = LumenGiPipeline.createMeshGBufferMaterial({ map, staticWorldSpace: true });
 
   const floorY = 1.0;
   const hung = new Mesh(new BoxGeometry(0.06, 0.24, 0.9), material);

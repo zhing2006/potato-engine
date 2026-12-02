@@ -37,23 +37,33 @@ function worldBoundingSphere(mesh: Mesh, out: Sphere): Sphere {
   return out.applyMatrix4(mesh.matrixWorld);
 }
 
+/** Flag in `Object3D.userData` indicating an entire subtree contains no mesh G-Buffer materials (e.g. voxel chunks). */
+export const SKIP_MESH_GBUFFER_SCAN_FLAG = 'skipMeshGBufferScan';
+
 /**
  * Fills `out` with the visible meshes of `scene` drawn with a mesh G-Buffer material. The entries already in
  * `out` are reused, so a scene that does not change allocates nothing frame after frame.
  */
 export function collectSceneMeshes(scene: Scene, out: SceneMesh[]): void {
   let count = 0;
-  scene.traverseVisible((node: Object3D) => {
+  const visit = (node: Object3D): void => {
+    if (!node.visible || node.userData?.[SKIP_MESH_GBUFFER_SCAN_FLAG] === true) return;
     const mesh = node as Mesh;
-    if (!mesh.isMesh || !drawsMeshGBuffer(mesh.material)) return;
-    let entry = out[count];
-    if (!entry) {
-      entry = { mesh, sphere: new Sphere() };
-      out.push(entry);
+    if (mesh.isMesh && drawsMeshGBuffer(mesh.material)) {
+      let entry = out[count];
+      if (!entry) {
+        entry = { mesh, sphere: new Sphere() };
+        out.push(entry);
+      }
+      entry.mesh = mesh;
+      worldBoundingSphere(mesh, entry.sphere);
+      count++;
     }
-    entry.mesh = mesh;
-    worldBoundingSphere(mesh, entry.sphere);
-    count++;
-  });
+    const children = node.children;
+    for (let i = 0, len = children.length; i < len; i++) {
+      visit(children[i]);
+    }
+  };
+  visit(scene);
   out.length = count;
 }

@@ -4,6 +4,8 @@ import {
   extractPaddedChunkVoxels,
   fillBox,
   greedyMeshChunk,
+  greedyMeshPaddedChunk,
+  MATERIAL_UV_LUT_STRIDE,
   MaterialRegistry,
   VoxelVolume,
 } from '../src/index.ts';
@@ -138,5 +140,48 @@ describe.concurrent('Greedy Mesher geometry, culling & local UV invariants', () 
         }
       }
     }
+  });
+
+  test('ignores stale transmissive scratch entries when meshing with a smaller material LUT', () => {
+    const cs = 16;
+    const pad = cs + 2;
+    const paddedVoxels = new Uint16Array(pad * pad * pad);
+    paddedVoxels[(3 * pad + 3) * pad + 3] = 300;
+
+    // First mesh with a larger LUT that marks material 300 as transmissive glass
+    const largeLut = new Float32Array(305 * MATERIAL_UV_LUT_STRIDE);
+    largeLut[300 * MATERIAL_UV_LUT_STRIDE + 1] = 1.0;
+    largeLut[300 * MATERIAL_UV_LUT_STRIDE + 2] = 1.0;
+    const glassMesh = greedyMeshPaddedChunk({
+      paddedVoxels,
+      chunkSize: cs,
+      originVoxelX: 0,
+      originVoxelY: 0,
+      originVoxelZ: 0,
+      uvOriginVoxelX: 0,
+      uvOriginVoxelY: 0,
+      uvOriginVoxelZ: 0,
+      materialUvLut: largeLut,
+      enableVertexAO: false,
+    });
+    expect(glassMesh.quadCount).toBe(0);
+    expect(glassMesh.transmissive?.quadCount).toBe(6);
+
+    // Next mesh with a smaller LUT (256 entries): material 300 is out of range and must be treated as opaque
+    const smallLut = new Float32Array(256 * MATERIAL_UV_LUT_STRIDE);
+    const opaqueMesh = greedyMeshPaddedChunk({
+      paddedVoxels,
+      chunkSize: cs,
+      originVoxelX: 0,
+      originVoxelY: 0,
+      originVoxelZ: 0,
+      uvOriginVoxelX: 0,
+      uvOriginVoxelY: 0,
+      uvOriginVoxelZ: 0,
+      materialUvLut: smallLut,
+      enableVertexAO: false,
+    });
+    expect(opaqueMesh.quadCount).toBe(6);
+    expect(opaqueMesh.transmissive).toBeNull();
   });
 });

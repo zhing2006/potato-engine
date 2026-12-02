@@ -477,12 +477,10 @@ export function deserializeVolumeBinary(data: ArrayBuffer | Uint8Array): VoxelVo
   const tableEnd = headerBytes + nonEmptyCount * 8;
   const poolStart = tableEnd;
 
-  // Read mixed brick payloads into temporary slice, then populate via public/brick ops so macroMask & dirty flags stay consistent!
   const tempWords = new Uint32Array(mixedBrickCount * BRICK_U32_COUNT);
   for (let w = 0; w < tempWords.length; w++) {
     tempWords[w] = dv.getUint32(poolStart + w * 4, true);
   }
-  const tempU16 = new Uint16Array(tempWords.buffer);
 
   let pos = headerBytes;
   for (let i = 0; i < nonEmptyCount; i++) {
@@ -500,20 +498,7 @@ export function deserializeVolumeBinary(data: ArrayBuffer | Uint8Array): VoxelVo
       vol.fillBrickUniform(bx, by, bz, decodeCellValue(entry));
     } else if (kind === CELL_MIXED) {
       const slot = decodeCellValue(entry);
-      const base = slot * 512;
-      const vx0 = bx * 8;
-      const vy0 = by * 8;
-      const vz0 = bz * 8;
-      for (let lz = 0; lz < 8; lz++) {
-        for (let ly = 0; ly < 8; ly++) {
-          for (let lx = 0; lx < 8; lx++) {
-            const mat = tempU16[base + (lx | (ly << 3) | (lz << 6))];
-            if (mat !== 0) {
-              vol.setVoxel(vx0 + lx, vy0 + ly, vz0 + lz, mat);
-            }
-          }
-        }
-      }
+      vol.loadBrickMixedWords(bx, by, bz, tempWords, slot * BRICK_U32_COUNT);
     }
   }
 

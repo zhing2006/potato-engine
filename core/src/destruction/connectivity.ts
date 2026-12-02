@@ -3,6 +3,8 @@ import {
   BRICK_MASK,
   BRICK_SHIFT,
   BRICK_VOXEL_COUNT,
+  CELL_EMPTY,
+  CELL_SOLID,
   VOXEL_SIZE_METERS,
 } from '../constants.ts';
 import { VoxelVolume } from '../voxel/voxel-volume.ts';
@@ -61,8 +63,7 @@ const NEIGHBOR_DZ = [0, 0, 0, 1, -1, 0] as const;
 const MARK_UNVISITED = 0;
 const MARK_GROUNDED = 1; // anchored, or part of a component known to be anchored
 const MARK_DETACHED = 2; // part of a fully enumerated floating component
-const MARK_VISITING = 3; // discovered by the search currently running
-const MARK_FIRST_GROUP = 4; // free bodies: MARK_FIRST_GROUP + index of the group that claimed the voxel
+const MARK_FIRST_GROUP = 4; // free bodies: MARK_FIRST_GROUP + groupIdx; static world: MARK_FIRST_GROUP + runId
 
 interface FlatComponent {
   xs: Int32Array;
@@ -72,17 +73,12 @@ interface FlatComponent {
   length: number;
 }
 
-// All work buffers below are module-level and reused between calls (the search is synchronous and never re-entered).
-// They start small and grow with the largest search actually run, not with `maxIslandVoxels`.
-
-// Voxels discovered so far, in discovery order
+// Module-level reusable work buffers (synchronous, non-reentrant)
 let visitedX = new Int32Array(4096);
 let visitedY = new Int32Array(4096);
 let visitedZ = new Int32Array(4096);
 let visitedMats = new Uint16Array(4096);
-/** Free bodies: group that discovered each voxel. */
 let visitedGroup = new Int32Array(4096);
-/** Next voxel in the same list of voxels still to expand, or -1. */
 let queueNext = new Int32Array(4096);
 
 function growVisited(): void {
@@ -99,10 +95,9 @@ function growVisited(): void {
   queueNext = grow(queueNext, new Int32Array(cap));
 }
 
-// Sparse per-voxel marks: one page of 512 marks per touched 8^3 brick, found through an open-addressing table
-let markTableKeys = new Int32Array(1024).fill(-1);
-let markTablePages = new Int32Array(1024);
-let markTableShift = 22; // 32 - log2(table size)
+// Direct-indexed brick -> page lookup with O(touchedBricks) reset (zero hash probing or full-table fills!)
+let brickToPage = new Int32Array(4096).fill(-1);
+let touchedBricks = new Int32Array(512);
 let markPool = new Int32Array(256 * BRICK_VOXEL_COUNT);
 let markPageCount = 0;
 let markBricksX = 0;
@@ -110,51 +105,44 @@ let markBricksY = 0;
 let markLastBrick = -1;
 let markLastBase = 0;
 
+// Static-world run outcome table: avoids re-walking all `count` voxels at the end of each search!
+// 0 = currently visiting, MARK_GROUNDED = 1, MARK_DETACHED = 2
+let runOutcome = new Uint8Array(256);
+
 function resetMarks(volume: VoxelVolume): void {
-  markTableKeys.fill(-1);
+  for (let i = 0; i < markPageCount; i++) {
+    brickToPage[touchedBricks[i]] = -1;
+  }
   markPageCount = 0;
+
+  const neededBricks = volume.indirection.length;
+  if (brickToPage.length < neededBricks) {
+    let nextLen = brickToPage.length;
+    while (nextLen < neededBricks) nextLen *= 2;
+    brickToPage = new Int32Array(nextLen).fill(-1);
+  }
+
   markBricksX = volume.bricksX;
   markBricksY = volume.bricksY;
   markLastBrick = -1;
   markLastBase = 0;
 }
 
-function growMarkTable(): void {
-  const oldKeys = markTableKeys;
-  const oldPages = markTablePages;
-  const size = oldKeys.length * 2;
-  markTableKeys = new Int32Array(size).fill(-1);
-  markTablePages = new Int32Array(size);
-  markTableShift--;
-  const mask = size - 1;
-  for (let i = 0; i < oldKeys.length; i++) {
-    const key = oldKeys[i];
-    if (key < 0) continue;
-    let slot = Math.imul(key, 0x9e3779b1) >>> markTableShift;
-    while (markTableKeys[slot] >= 0) slot = (slot + 1) & mask;
-    markTableKeys[slot] = key;
-    markTablePages[slot] = oldPages[i];
-  }
-}
-
-/** Start of a brick's page inside `markPool`, allocating a zeroed page the first time the brick is touched. */
+/** Start of a brick's 512-entry page inside `markPool`, allocating a zeroed page on first touch. */
 function markPageBase(brick: number): number {
-  const mask = markTableKeys.length - 1;
-  let slot = Math.imul(brick, 0x9e3779b1) >>> markTableShift;
-  for (;;) {
-    const key = markTableKeys[slot];
-    if (key === brick) return markTablePages[slot] * BRICK_VOXEL_COUNT;
-    if (key < 0) break;
-    slot = (slot + 1) & mask;
-  }
+  const existing = brickToPage[brick];
+  if (existing >= 0) return existing << 9;
 
-  // Keep the table at most half full so probe sequences stay short
-  if ((markPageCount + 1) * 2 > markTableKeys.length) {
-    growMarkTable();
-    return markPageBase(brick);
-  }
   const page = markPageCount++;
-  const base = page * BRICK_VOXEL_COUNT;
+  if (page === touchedBricks.length) {
+    const nextTouched = new Int32Array(touchedBricks.length * 2);
+    nextTouched.set(touchedBricks);
+    touchedBricks = nextTouched;
+  }
+  touchedBricks[page] = brick;
+  brickToPage[brick] = page;
+
+  const base = page << 9;
   if (base + BRICK_VOXEL_COUNT > markPool.length) {
     const grown = new Int32Array(markPool.length * 2);
     grown.set(markPool);
@@ -162,12 +150,9 @@ function markPageBase(brick: number): number {
   } else {
     markPool.fill(0, base, base + BRICK_VOXEL_COUNT);
   }
-  markTableKeys[slot] = brick;
-  markTablePages[slot] = page;
   return base;
 }
 
-/** Index of a voxel's mark inside `markPool` (consecutive lookups mostly land in the same brick). */
 function markIndex(x: number, y: number, z: number): number {
   const brick =
     (x >>> BRICK_SHIFT) + markBricksX * ((y >>> BRICK_SHIFT) + markBricksY * (z >>> BRICK_SHIFT));
@@ -187,7 +172,7 @@ let levelHead = new Int32Array(0);
 
 // Free bodies: per-group union-find parent, voxel count, open queue and status
 const GROUP_LIVE = 0;
-const GROUP_FINISHED = 1; // fully enumerated without meeting an anchor
+const GROUP_FINISHED = 1;
 const GROUP_ANCHORED = 2;
 let groupParent = new Int32Array(64);
 let groupCount = new Int32Array(64);
@@ -219,22 +204,12 @@ function findGroup(group: number): number {
   return root;
 }
 
-/** Voxels a free body's group expands before the smallest live group is picked again. */
 const GROUP_EXPAND_BATCH = 64;
 
 /**
  * Incremental 3D 6-neighbor connectivity search around a modified bounding box [minX..maxX, minY..maxY, minZ..maxZ].
  * Finds the solid components that lost their support, cuts them from `sourceVolume`, and packages them into
  * detached VoxelVolumes + micro-debris pieces.
- *
- * - With a ground anchor (static world), a component is supported while it reaches y === 0 or an anchored material.
- *   The search always expands the lowest open voxel next (the newest one among equals), so a supported structure is
- *   recognised after walking down one way to the ground instead of flooding the building.
- * - Without one (a dynamic body), the pieces the edit separated are flooded side by side, smallest first, and the
- *   search stops as soon as only the largest is left: that one stays in place and never has to be walked in full.
- *   A hit that does not split the body is recognised from the voxels around the crater alone.
- *
- * Components larger than `maxIslandVoxels` count as anchored.
  */
 export function extractDisconnectedIslands(
   sourceVolume: VoxelVolume,
@@ -250,7 +225,6 @@ export function extractDisconnectedIslands(
   const maxIslandVoxels = options.maxIslandVoxels ?? DEFAULT_MAX_ISLAND_VOXELS;
   const groundAnchor = options.groundAnchorAtYZero ?? true;
 
-  // Seeds: every solid voxel within 1 cell of the edited region
   const box: SeedBox = {
     x0: Math.max(0, (minX | 0) - 1),
     y0: Math.max(0, (minY | 0) - 1),
@@ -289,7 +263,6 @@ export function extractDisconnectedIslands(
 
   for (const comp of components) {
     const { xs, ys, zs, mats, length } = comp;
-    // Cut all voxels of this disconnected component out of sourceVolume via encapsulated batch API
     sourceVolume.clearVoxelsBatch(xs, ys, zs, length);
 
     if (length <= microThreshold) {
@@ -365,7 +338,8 @@ type AnchorTest = ((materialId: number) => boolean) | null;
 
 /**
  * Static world: every component around the seed box that reaches neither y === 0 nor an anchored material.
- * One search per still-unmarked seed; each walks downwards first and ends as soon as it is known to be supported.
+ * Uses direct-indexed brick pages, single-pass `runOutcome` resolution (zero relabeling pass), and zero-copy
+ * monotonic `subarray` slices into `visited*` for detached islands!
  */
 function findUnsupportedComponents(
   volume: VoxelVolume,
@@ -376,33 +350,79 @@ function findUnsupportedComponents(
   const sx = volume.sizeX;
   const sy = volume.sizeY;
   const sz = volume.sizeZ;
-  const readCursor = volume.createReadCursor();
+  const bricksX = volume.bricksX;
+  const bricksY = volume.bricksY;
+  const indirection = volume.indirection;
+  const pool16 = volume.brickPool16;
   const components: FlatComponent[] = [];
 
   if (levelHead.length < sy) levelHead = new Int32Array(sy).fill(-1);
 
+  let savedOffset = 0;
+  let nextRunId = 0;
+
+  let cachedBrick = -1;
+  let cachedKind = CELL_EMPTY;
+  let cachedVal = 0;
+  let cachedPageBase = 0;
+
   for (let seedZ = box.z0; seedZ <= box.z1; seedZ++) {
     for (let seedY = box.y0; seedY <= box.y1; seedY++) {
       for (let seedX = box.x0; seedX <= box.x1; seedX++) {
-        const seedMat = readCursor.get(seedX, seedY, seedZ);
+        const sBrick =
+          (seedX >>> BRICK_SHIFT) +
+          bricksX * ((seedY >>> BRICK_SHIFT) + bricksY * (seedZ >>> BRICK_SHIFT));
+        if (sBrick !== cachedBrick) {
+          cachedBrick = sBrick;
+          const entry = indirection[sBrick];
+          if (entry === CELL_EMPTY) {
+            cachedKind = CELL_EMPTY;
+            continue;
+          }
+          cachedKind = entry >>> 30;
+          cachedVal =
+            cachedKind === CELL_SOLID
+              ? entry & 0x3fffffff
+              : (entry & 0x3fffffff) * BRICK_VOXEL_COUNT;
+          cachedPageBase = markPageBase(sBrick);
+        } else if (cachedKind === CELL_EMPTY) {
+          continue;
+        }
+
+        const sLocal =
+          (seedX & BRICK_MASK) | ((seedY & BRICK_MASK) << 3) | ((seedZ & BRICK_MASK) << 6);
+        const seedMat = cachedKind === CELL_SOLID ? cachedVal : pool16[cachedVal + sLocal];
         if (seedMat === AIR_MATERIAL_ID) continue;
-        const seedMark = markIndex(seedX, seedY, seedZ);
-        if (markPool[seedMark] !== MARK_UNVISITED) continue;
+
+        const seedMark = cachedPageBase + sLocal;
+        const seedRaw = markPool[seedMark];
+        if (seedRaw !== MARK_UNVISITED) continue;
         if (isAnchored?.(seedMat)) {
           markPool[seedMark] = MARK_GROUNDED;
           continue;
         }
-        markPool[seedMark] = MARK_VISITING;
 
-        visitedX[0] = seedX;
-        visitedY[0] = seedY;
-        visitedZ[0] = seedZ;
-        visitedMats[0] = seedMat;
-        queueNext[0] = -1;
-        levelHead[seedY] = 0;
-        let count = 1;
+        const runId = nextRunId++;
+        if (runId === runOutcome.length) {
+          const grown = new Uint8Array(runOutcome.length * 2);
+          grown.set(runOutcome);
+          runOutcome = grown;
+        }
+        runOutcome[runId] = 0;
+        const runMark = MARK_FIRST_GROUP + runId;
+        markPool[seedMark] = runMark;
+
+        const base = savedOffset;
+        if (base === visitedX.length) growVisited();
+        visitedX[base] = seedX;
+        visitedY[base] = seedY;
+        visitedZ[base] = seedZ;
+        visitedMats[base] = seedMat;
+        queueNext[base] = -1;
+        levelHead[seedY] = base;
+
+        let end = base + 1;
         let open = 1;
-        // Lowest height that may still hold open voxels, and the span of heights whose stacks were used
         let lowY = seedY;
         let usedMinY = seedY;
         let usedMaxY = seedY;
@@ -423,35 +443,63 @@ function findUnsupportedComponents(
             const ny = cy + NEIGHBOR_DY[dir];
             const nz = cz + NEIGHBOR_DZ[dir];
             if (nx < 0 || ny < 0 || nz < 0 || nx >= sx || ny >= sy || nz >= sz) continue;
-            const nMat = readCursor.get(nx, ny, nz);
+
+            const nBrick =
+              (nx >>> BRICK_SHIFT) +
+              bricksX * ((ny >>> BRICK_SHIFT) + bricksY * (nz >>> BRICK_SHIFT));
+            if (nBrick !== cachedBrick) {
+              cachedBrick = nBrick;
+              const entry = indirection[nBrick];
+              if (entry === CELL_EMPTY) {
+                cachedKind = CELL_EMPTY;
+                continue;
+              }
+              cachedKind = entry >>> 30;
+              cachedVal =
+                cachedKind === CELL_SOLID
+                  ? entry & 0x3fffffff
+                  : (entry & 0x3fffffff) * BRICK_VOXEL_COUNT;
+              cachedPageBase = markPageBase(nBrick);
+            } else if (cachedKind === CELL_EMPTY) {
+              continue;
+            }
+
+            const nLocal = (nx & BRICK_MASK) | ((ny & BRICK_MASK) << 3) | ((nz & BRICK_MASK) << 6);
+            const nMat = cachedKind === CELL_SOLID ? cachedVal : pool16[cachedVal + nLocal];
             if (nMat === AIR_MATERIAL_ID) continue;
             if (isAnchored?.(nMat)) {
               grounded = true;
               break;
             }
 
-            const mark = markIndex(nx, ny, nz);
-            const state = markPool[mark];
-            if (state === MARK_GROUNDED) {
-              grounded = true;
-              break;
+            const mark = cachedPageBase + nLocal;
+            const rawState = markPool[mark];
+            if (rawState !== MARK_UNVISITED) {
+              if (
+                rawState === MARK_GROUNDED ||
+                (rawState >= MARK_FIRST_GROUP &&
+                  runOutcome[rawState - MARK_FIRST_GROUP] === MARK_GROUNDED)
+              ) {
+                grounded = true;
+                break;
+              }
+              continue;
             }
-            if (state !== MARK_UNVISITED) continue;
 
-            markPool[mark] = MARK_VISITING;
-            if (count === visitedX.length) growVisited();
-            visitedX[count] = nx;
-            visitedY[count] = ny;
-            visitedZ[count] = nz;
-            visitedMats[count] = nMat;
-            queueNext[count] = levelHead[ny];
-            levelHead[ny] = count;
+            markPool[mark] = runMark;
+            if (end === visitedX.length) growVisited();
+            visitedX[end] = nx;
+            visitedY[end] = ny;
+            visitedZ[end] = nz;
+            visitedMats[end] = nMat;
+            queueNext[end] = levelHead[ny];
+            levelHead[ny] = end;
             open++;
-            count++;
+            end++;
             if (ny < lowY) lowY = ny;
             if (ny < usedMinY) usedMinY = ny;
             if (ny > usedMaxY) usedMaxY = ny;
-            if (ny === 0 || count > maxIslandVoxels) {
+            if (ny === 0 || end - base > maxIslandVoxels) {
               grounded = true;
               break;
             }
@@ -459,19 +507,16 @@ function findUnsupportedComponents(
         }
 
         levelHead.fill(-1, usedMinY, usedMaxY + 1);
-
-        const finalMark = grounded ? MARK_GROUNDED : MARK_DETACHED;
-        for (let i = 0; i < count; i++) {
-          markPool[markIndex(visitedX[i], visitedY[i], visitedZ[i])] = finalMark;
-        }
+        runOutcome[runId] = grounded ? MARK_GROUNDED : MARK_DETACHED;
 
         if (!grounded) {
+          savedOffset = end;
           components.push({
-            xs: visitedX.slice(0, count),
-            ys: visitedY.slice(0, count),
-            zs: visitedZ.slice(0, count),
-            mats: visitedMats.slice(0, count),
-            length: count,
+            xs: visitedX.subarray(base, end),
+            ys: visitedY.subarray(base, end),
+            zs: visitedZ.subarray(base, end),
+            mats: visitedMats.subarray(base, end),
+            length: end - base,
           });
         }
       }
@@ -483,13 +528,6 @@ function findUnsupportedComponents(
 
 /**
  * Dynamic body (nothing counts as ground): the pieces that broke off around the seed box.
- *
- * The solid voxels inside the box are first grouped by their connections within the box. One group and no anchor
- * means the body is still in one piece, and nothing further is searched. Otherwise the groups are flooded outwards,
- * always the smallest one next, merging the ones that meet. A group that runs out of voxels is a complete piece.
- * - No anchored material involved: the largest piece stays in the body and all others break off, so the flood stops
- *   once a single group is left that is already larger than every complete piece.
- * - An anchored material or a piece over `maxIslandVoxels` involved: those pieces stay, every complete piece breaks off.
  */
 function findBrokenOffComponents(
   volume: VoxelVolume,
@@ -500,9 +538,16 @@ function findBrokenOffComponents(
   const sx = volume.sizeX;
   const sy = volume.sizeY;
   const sz = volume.sizeZ;
-  const readCursor = volume.createReadCursor();
+  const bricksX = volume.bricksX;
+  const bricksY = volume.bricksY;
+  const indirection = volume.indirection;
+  const pool16 = volume.brickPool16;
 
-  let total = 0; // voxels recorded in visited*
+  let cachedBrick = -1;
+  let cachedKind = CELL_EMPTY;
+  let cachedVal = 0;
+
+  let total = 0;
   let groups = 0;
   let hasAnchor = false;
 
@@ -510,7 +555,32 @@ function findBrokenOffComponents(
   for (let seedZ = box.z0; seedZ <= box.z1; seedZ++) {
     for (let seedY = box.y0; seedY <= box.y1; seedY++) {
       for (let seedX = box.x0; seedX <= box.x1; seedX++) {
-        const seedMat = readCursor.get(seedX, seedY, seedZ);
+        const sBrick =
+          (seedX >>> BRICK_SHIFT) +
+          bricksX * ((seedY >>> BRICK_SHIFT) + bricksY * (seedZ >>> BRICK_SHIFT));
+        if (sBrick !== cachedBrick) {
+          cachedBrick = sBrick;
+          const entry = indirection[sBrick];
+          if (entry === CELL_EMPTY) {
+            cachedKind = CELL_EMPTY;
+            continue;
+          }
+          cachedKind = entry >>> 30;
+          cachedVal =
+            cachedKind === CELL_SOLID
+              ? entry & 0x3fffffff
+              : (entry & 0x3fffffff) * BRICK_VOXEL_COUNT;
+        } else if (cachedKind === CELL_EMPTY) {
+          continue;
+        }
+
+        const seedMat =
+          cachedKind === CELL_SOLID
+            ? cachedVal
+            : pool16[
+                cachedVal +
+                  ((seedX & BRICK_MASK) | ((seedY & BRICK_MASK) << 3) | ((seedZ & BRICK_MASK) << 6))
+              ];
         if (seedMat === AIR_MATERIAL_ID) continue;
         const seedMark = markIndex(seedX, seedY, seedZ);
         if (markPool[seedMark] !== MARK_UNVISITED) continue;
@@ -536,7 +606,6 @@ function findBrokenOffComponents(
         visitedMats[total] = seedMat;
         total++;
 
-        // The group's voxels are recorded back to back, so the scan position doubles as its work queue
         for (let scan = first; scan < total; scan++) {
           const cx = visitedX[scan];
           const cy = visitedY[scan];
@@ -547,7 +616,33 @@ function findBrokenOffComponents(
             const nz = cz + NEIGHBOR_DZ[dir];
             if (nx < box.x0 || ny < box.y0 || nz < box.z0) continue;
             if (nx > box.x1 || ny > box.y1 || nz > box.z1) continue;
-            const nMat = readCursor.get(nx, ny, nz);
+
+            const nBrick =
+              (nx >>> BRICK_SHIFT) +
+              bricksX * ((ny >>> BRICK_SHIFT) + bricksY * (nz >>> BRICK_SHIFT));
+            if (nBrick !== cachedBrick) {
+              cachedBrick = nBrick;
+              const entry = indirection[nBrick];
+              if (entry === CELL_EMPTY) {
+                cachedKind = CELL_EMPTY;
+                continue;
+              }
+              cachedKind = entry >>> 30;
+              cachedVal =
+                cachedKind === CELL_SOLID
+                  ? entry & 0x3fffffff
+                  : (entry & 0x3fffffff) * BRICK_VOXEL_COUNT;
+            } else if (cachedKind === CELL_EMPTY) {
+              continue;
+            }
+
+            const nMat =
+              cachedKind === CELL_SOLID
+                ? cachedVal
+                : pool16[
+                    cachedVal +
+                      ((nx & BRICK_MASK) | ((ny & BRICK_MASK) << 3) | ((nz & BRICK_MASK) << 6))
+                  ];
             if (nMat === AIR_MATERIAL_ID) continue;
             if (isAnchored?.(nMat)) {
               groupStatus[group] = GROUP_ANCHORED;
@@ -566,7 +661,6 @@ function findBrokenOffComponents(
           }
         }
 
-        // Queue every voxel of the group for the outward flood
         for (let i = first; i < total; i++) {
           visitedGroup[i] = group;
           queueNext[i] = i + 1 < total ? i + 1 : -1;
@@ -597,7 +691,6 @@ function findBrokenOffComponents(
       }
     }
     if (liveCount === 0) break;
-    // A single group left that already outgrew every complete piece is the part that stays
     if (liveCount === 1 && !hasAnchor && groupCount[next] > largestFinished) break;
 
     let group = next;
@@ -619,7 +712,32 @@ function findBrokenOffComponents(
         const ny = cy + NEIGHBOR_DY[dir];
         const nz = cz + NEIGHBOR_DZ[dir];
         if (nx < 0 || ny < 0 || nz < 0 || nx >= sx || ny >= sy || nz >= sz) continue;
-        const nMat = readCursor.get(nx, ny, nz);
+
+        const nBrick =
+          (nx >>> BRICK_SHIFT) + bricksX * ((ny >>> BRICK_SHIFT) + bricksY * (nz >>> BRICK_SHIFT));
+        if (nBrick !== cachedBrick) {
+          cachedBrick = nBrick;
+          const entry = indirection[nBrick];
+          if (entry === CELL_EMPTY) {
+            cachedKind = CELL_EMPTY;
+            continue;
+          }
+          cachedKind = entry >>> 30;
+          cachedVal =
+            cachedKind === CELL_SOLID
+              ? entry & 0x3fffffff
+              : (entry & 0x3fffffff) * BRICK_VOXEL_COUNT;
+        } else if (cachedKind === CELL_EMPTY) {
+          continue;
+        }
+
+        const nMat =
+          cachedKind === CELL_SOLID
+            ? cachedVal
+            : pool16[
+                cachedVal +
+                  ((nx & BRICK_MASK) | ((ny & BRICK_MASK) << 3) | ((nz & BRICK_MASK) << 6))
+              ];
         if (nMat === AIR_MATERIAL_ID) continue;
         if (isAnchored?.(nMat)) {
           groupStatus[group] = GROUP_ANCHORED;
@@ -657,7 +775,6 @@ function findBrokenOffComponents(
           groupStatus[group] = GROUP_ANCHORED;
           break;
         }
-        // Two live groups met: they are one piece. The earlier-found group absorbs the other, queue and all.
         const keep = Math.min(group, other);
         const gone = Math.max(group, other);
         groupParent[gone] = keep;
@@ -677,7 +794,7 @@ function findBrokenOffComponents(
     }
   }
 
-  // 3. Pick the pieces that break off: every complete one, except the largest when nothing anchors the body
+  // 3. Pick the pieces that break off
   let live = -1;
   let largestComplete = -1;
   for (let g = 0; g < groups; g++) {
@@ -685,7 +802,6 @@ function findBrokenOffComponents(
     if (groupStatus[g] === GROUP_LIVE) {
       live = g;
     } else if (groupStatus[g] === GROUP_FINISHED) {
-      // Equal sizes: the piece found first stays
       if (largestComplete < 0 || groupCount[g] > groupCount[largestComplete]) largestComplete = g;
     }
   }

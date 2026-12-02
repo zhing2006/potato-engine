@@ -76,11 +76,27 @@ export const BUILTIN_MATERIAL_IDS = {
   RUBBER: 30,
 } as const;
 
+export interface CpuMaterialTables {
+  /** 1 if material id > 0 and destructible !== false, else 0. */
+  destructible: Uint8Array;
+  /** Durability per material id (default 50 for unregistered ids). */
+  durability: Float32Array;
+  /** Damaged crust material id, or -1 if none. */
+  damagedMaterialId: Int32Array;
+  /** Mass in kg of one 0.1m voxel (density * 0.001), 0 for air. */
+  voxelMassKg: Float32Array;
+  /** Penetration energy decay per 0.1m voxel (default 15). */
+  penetrationDecay: Float32Array;
+  /** 4 floats per material id: [r, g, b, validFlag (1 for non-air registered, 0 otherwise)]. */
+  albedo4: Float32Array;
+}
+
 export class MaterialRegistry {
   private readonly byId = new Map<number, VoxelMaterialDef>();
   private readonly byName = new Map<string, VoxelMaterialDef>();
   private maxRegisteredId = 0;
   private transmissionLut: Float32Array | null = null;
+  private cpuTables: CpuMaterialTables | null = null;
 
   constructor(includeDefaults = true) {
     if (includeDefaults) {
@@ -96,7 +112,56 @@ export class MaterialRegistry {
       this.maxRegisteredId = def.id;
     }
     this.transmissionLut = null;
+    this.cpuTables = null;
     return def;
+  }
+
+  /** Flat typed lookup tables for hot CPU loops (destruction, cuboid merging, penetration, albedo). */
+  getCpuTables(): CpuMaterialTables {
+    if (this.cpuTables) return this.cpuTables;
+    const count = Math.max(256, this.maxRegisteredId + 1);
+    const destructible = new Uint8Array(count);
+    destructible.fill(1, 1);
+    const durability = new Float32Array(count);
+    durability.fill(50);
+    durability[AIR_MATERIAL_ID] = 0;
+    const damagedMaterialId = new Int32Array(count);
+    damagedMaterialId.fill(-1);
+    const voxelMassKg = new Float32Array(count);
+    voxelMassKg.fill(1.8);
+    voxelMassKg[AIR_MATERIAL_ID] = 0;
+    const penetrationDecay = new Float32Array(count);
+    penetrationDecay.fill(15);
+    penetrationDecay[AIR_MATERIAL_ID] = 0;
+    const albedo4 = new Float32Array(count * 4);
+
+    for (const mat of this.byId.values()) {
+      const id = mat.id;
+      if (id === AIR_MATERIAL_ID) {
+        destructible[id] = 0;
+        continue;
+      }
+      destructible[id] = mat.destructible === false ? 0 : 1;
+      durability[id] = mat.durability;
+      damagedMaterialId[id] = mat.damagedMaterialId !== undefined ? mat.damagedMaterialId : -1;
+      voxelMassKg[id] = mat.density * 0.001;
+      penetrationDecay[id] = mat.penetrationDecay;
+      const aBase = id * 4;
+      albedo4[aBase] = mat.albedo[0];
+      albedo4[aBase + 1] = mat.albedo[1];
+      albedo4[aBase + 2] = mat.albedo[2];
+      albedo4[aBase + 3] = 1;
+    }
+
+    this.cpuTables = {
+      destructible,
+      durability,
+      damagedMaterialId,
+      voxelMassKg,
+      penetrationDecay,
+      albedo4,
+    };
+    return this.cpuTables;
   }
 
   /** True for see-through materials (those registered with `transmission`). */

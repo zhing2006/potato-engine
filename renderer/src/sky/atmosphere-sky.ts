@@ -454,31 +454,33 @@ export class AtmosphereSky {
       ).toVar();
 
       if (discEdge) {
-        const threshold = float((1 - Math.cos(this.sunAngularRadius)) * 2);
-        const discToward = (body: Vec3Node) => {
-          const delta = rayDir.sub(body).toConst();
-          const dist2 = dot(delta, delta);
-          // d(dist2) across one pixel, in place of fwidth: this runs inside non-uniform control flow
-          const edge = max(sqrt(dist2).mul(discEdge).mul(2.0), float(1e-7));
-          // 1 inside the disc, 0 outside; smoothstep needs its edges in ascending order
-          const outside = smoothstep(threshold.sub(edge), threshold, dist2);
-          return { delta, shape: float(1.0).sub(outside) };
-        };
-        const sunDisc = discToward(this.uSunDir);
-        const moonDisc = discToward(this.uMoonDir);
-        // The Moon's disc, the size of the Sun's, lit on the side toward the Sun
-        const onDisc = moonDisc.delta.div(this.sunAngularRadius).toConst();
-        const discNormal = onDisc.sub(
-          this.uMoonDir.mul(sqrt(max(float(1.0).sub(dot(onDisc, onDisc)), float(0.0)))),
-        );
-        const moonLit = smoothstep(-0.02, 0.06, dot(discNormal, this.uSunDir)).mul(
-          this.uMoonFullOverPhase,
-        );
-        const discs = this.lightTexel(LIGHT_TEXEL_SUN_DISC)
-          .mul(sunDisc.shape)
-          .add(this.lightTexel(LIGHT_TEXEL_MOON_DISC).mul(moonDisc.shape).mul(moonLit));
-        // The ground hides a disc below the horizon, as it does the sky
-        sky.addAssign(discs.mul(aboveGround).mul(discGain ?? float(1.0)));
+        If(max(dot(rayDir, this.uSunDir), dot(rayDir, this.uMoonDir)).greaterThan(0.995), () => {
+          const threshold = float((1 - Math.cos(this.sunAngularRadius)) * 2);
+          const discToward = (body: Vec3Node) => {
+            const delta = rayDir.sub(body).toConst();
+            const dist2 = dot(delta, delta);
+            // d(dist2) across one pixel, in place of fwidth: this runs inside non-uniform control flow
+            const edge = max(sqrt(dist2).mul(discEdge).mul(2.0), float(1e-7));
+            // 1 inside the disc, 0 outside; smoothstep needs its edges in ascending order
+            const outside = smoothstep(threshold.sub(edge), threshold, dist2);
+            return { delta, shape: float(1.0).sub(outside) };
+          };
+          const sunDisc = discToward(this.uSunDir);
+          const moonDisc = discToward(this.uMoonDir);
+          // The Moon's disc, the size of the Sun's, lit on the side toward the Sun
+          const onDisc = moonDisc.delta.div(this.sunAngularRadius).toConst();
+          const discNormal = onDisc.sub(
+            this.uMoonDir.mul(sqrt(max(float(1.0).sub(dot(onDisc, onDisc)), float(0.0)))),
+          );
+          const moonLit = smoothstep(-0.02, 0.06, dot(discNormal, this.uSunDir)).mul(
+            this.uMoonFullOverPhase,
+          );
+          const discs = this.lightTexel(LIGHT_TEXEL_SUN_DISC)
+            .mul(sunDisc.shape)
+            .add(this.lightTexel(LIGHT_TEXEL_MOON_DISC).mul(moonDisc.shape).mul(moonLit));
+          // The ground hides a disc below the horizon, as it does the sky
+          sky.addAssign(discs.mul(aboveGround).mul(discGain ?? float(1.0)));
+        });
       }
 
       // The Sun's disc is several thousand times above what a half-float target holds
@@ -491,15 +493,17 @@ export class AtmosphereSky {
    * probe (no discs). Cheaper than `skyRadiance` and usable in any shader stage; meant for diffuse rays.
    */
   probeLookup(dir: Vec3Node): Vec3Node {
-    const uv = octahedralEncode(dir).mul(0.5).add(0.5);
-    const maxTexel = float(SKY_PROBE_MAP_SIZE - 1);
-    const tx = clamp(floor(uv.x.mul(SKY_PROBE_MAP_SIZE)), float(0.0), maxTexel).toInt();
-    const ty = clamp(floor(uv.y.mul(SKY_PROBE_MAP_SIZE)), float(0.0), maxTexel).toInt();
-    return mix(
-      this.lightTexel(LIGHT_TEXEL_BOUNCE),
-      textureLoad(this.probeTarget.texture, ivec2(tx, ty)).xyz,
-      this.aboveGround(dir),
-    );
+    return Fn(() => {
+      const uv = octahedralEncode(dir).mul(0.5).add(0.5);
+      const maxTexel = float(SKY_PROBE_MAP_SIZE - 1);
+      const tx = clamp(floor(uv.x.mul(SKY_PROBE_MAP_SIZE)), float(0.0), maxTexel).toInt();
+      const ty = clamp(floor(uv.y.mul(SKY_PROBE_MAP_SIZE)), float(0.0), maxTexel).toInt();
+      const skyCol = textureLoad(this.probeTarget.texture, ivec2(tx, ty)).xyz.toVar();
+      If(dir.y.lessThan(0.03), () => {
+        skyCol.assign(mix(this.lightTexel(LIGHT_TEXEL_BOUNCE), skyCol, this.aboveGround(dir)));
+      });
+      return skyCol;
+    })();
   }
 
   /**

@@ -1,7 +1,13 @@
 import {
   AIR_MATERIAL_ID,
+  BRICK_MASK,
   BRICK_SHIFT,
   BRICK_SIZE,
+  BRICK_VOXEL_COUNT,
+  CELL_EMPTY,
+  CELL_SOLID,
+  decodeCellKind,
+  decodeCellValue,
   INV_VOXEL_SIZE,
   MACRO_VOXEL_SIZE,
   VOXEL_SIZE_METERS,
@@ -65,6 +71,16 @@ function fallbackAxisFromDir(dx: number, dy: number, dz: number): number {
   return 2;
 }
 
+let slabTMin = 0;
+let slabTMax = 0;
+let slabEntryAxis = -1;
+
+function computeTMax(pos: number, v: number, step: number, d: number): number {
+  if (step > 0) return (v + 1 - pos) / d;
+  if (step < 0) return (v - pos) / d;
+  return Number.POSITIVE_INFINITY;
+}
+
 function intersectRayBox(
   ox: number,
   oy: number,
@@ -75,42 +91,78 @@ function intersectRayBox(
   maxX: number,
   maxY: number,
   maxZ: number,
-): [number, number, number] | null {
+): boolean {
   let tMin = 0;
   let tMax = Number.POSITIVE_INFINITY;
   let entryAxis = -1;
 
-  const axes: Array<[number, number, number]> = [
-    [ox, dx, maxX],
-    [oy, dy, maxY],
-    [oz, dz, maxZ],
-  ];
-
-  for (let axisIdx = 0; axisIdx < 3; axisIdx++) {
-    const [o, d, bound] = axes[axisIdx];
-    if (Math.abs(d) < 1e-12) {
-      if (o < 0 || o > bound) return null;
-    } else {
-      const invD = 1 / d;
-      let t1 = (0 - o) * invD;
-      let t2 = (bound - o) * invD;
-      if (t1 > t2) {
-        const tmp = t1;
-        t1 = t2;
-        t2 = tmp;
-      }
-      if (t1 > tMin) {
-        tMin = t1;
-        entryAxis = axisIdx;
-      } else if (entryAxis === -1 && t1 > -SURFACE_START_EPS && t2 > 0) {
-        // Origin lies on this face and the ray heads inward: it still enters through this face
-        entryAxis = axisIdx;
-      }
-      if (t2 < tMax) tMax = t2;
-      if (tMin > tMax) return null;
+  if (Math.abs(dx) < 1e-12) {
+    if (ox < 0 || ox > maxX) return false;
+  } else {
+    const invD = 1 / dx;
+    let t1 = -ox * invD;
+    let t2 = (maxX - ox) * invD;
+    if (t1 > t2) {
+      const tmp = t1;
+      t1 = t2;
+      t2 = tmp;
     }
+    if (t1 > tMin) {
+      tMin = t1;
+      entryAxis = 0;
+    } else if (entryAxis === -1 && t1 > -SURFACE_START_EPS && t2 > 0) {
+      entryAxis = 0;
+    }
+    if (t2 < tMax) tMax = t2;
+    if (tMin > tMax) return false;
   }
-  return [tMin, tMax, entryAxis];
+
+  if (Math.abs(dy) < 1e-12) {
+    if (oy < 0 || oy > maxY) return false;
+  } else {
+    const invD = 1 / dy;
+    let t1 = -oy * invD;
+    let t2 = (maxY - oy) * invD;
+    if (t1 > t2) {
+      const tmp = t1;
+      t1 = t2;
+      t2 = tmp;
+    }
+    if (t1 > tMin) {
+      tMin = t1;
+      entryAxis = 1;
+    } else if (entryAxis === -1 && t1 > -SURFACE_START_EPS && t2 > 0) {
+      entryAxis = 1;
+    }
+    if (t2 < tMax) tMax = t2;
+    if (tMin > tMax) return false;
+  }
+
+  if (Math.abs(dz) < 1e-12) {
+    if (oz < 0 || oz > maxZ) return false;
+  } else {
+    const invD = 1 / dz;
+    let t1 = -oz * invD;
+    let t2 = (maxZ - oz) * invD;
+    if (t1 > t2) {
+      const tmp = t1;
+      t1 = t2;
+      t2 = tmp;
+    }
+    if (t1 > tMin) {
+      tMin = t1;
+      entryAxis = 2;
+    } else if (entryAxis === -1 && t1 > -SURFACE_START_EPS && t2 > 0) {
+      entryAxis = 2;
+    }
+    if (t2 < tMax) tMax = t2;
+    if (tMin > tMax) return false;
+  }
+
+  slabTMin = tMin;
+  slabTMax = tMax;
+  slabEntryAxis = entryAxis;
+  return true;
 }
 
 /**
@@ -138,24 +190,29 @@ export function raycastVolume(
   const dy = dirY / len;
   const dz = dirZ / len;
 
+  const sizeX = volume.sizeX;
+  const sizeY = volume.sizeY;
+  const sizeZ = volume.sizeZ;
+
   // Convert to voxel-space units (1 unit = 1 voxel = 0.1m)
   const ox = originMetersX * INV_VOXEL_SIZE;
   const oy = originMetersY * INV_VOXEL_SIZE;
   const oz = originMetersZ * INV_VOXEL_SIZE;
   const maxVoxDist = maxDistanceMeters * INV_VOXEL_SIZE;
 
-  const slab = intersectRayBox(ox, oy, oz, dx, dy, dz, volume.sizeX, volume.sizeY, volume.sizeZ);
-  if (!slab) return null;
+  if (!intersectRayBox(ox, oy, oz, dx, dy, dz, sizeX, sizeY, sizeZ)) return null;
 
-  const [tEntry, tExit, entryAxis] = slab;
+  const tEntry = slabTMin;
+  const tExit = slabTMax;
+  const entryAxis = slabEntryAxis;
   if (tEntry > maxVoxDist) return null;
 
   const tLimit = Math.min(tExit, maxVoxDist);
   let t = tEntry > 0 ? tEntry + 1e-5 : 0;
 
-  let vx = Math.min(volume.sizeX - 1, Math.max(0, Math.floor(ox + dx * t)));
-  let vy = Math.min(volume.sizeY - 1, Math.max(0, Math.floor(oy + dy * t)));
-  let vz = Math.min(volume.sizeZ - 1, Math.max(0, Math.floor(oz + dz * t)));
+  let vx = Math.min(sizeX - 1, Math.max(0, Math.floor(ox + dx * t)));
+  let vy = Math.min(sizeY - 1, Math.max(0, Math.floor(oy + dy * t)));
+  let vz = Math.min(sizeZ - 1, Math.max(0, Math.floor(oz + dz * t)));
 
   const stepX = dx > 0 ? 1 : dx < 0 ? -1 : 0;
   const stepY = dy > 0 ? 1 : dy < 0 ? -1 : 0;
@@ -165,12 +222,6 @@ export function raycastVolume(
   const tDeltaY = stepY !== 0 ? Math.abs(1 / dy) : Number.POSITIVE_INFINITY;
   const tDeltaZ = stepZ !== 0 ? Math.abs(1 / dz) : Number.POSITIVE_INFINITY;
 
-  const computeTMax = (pos: number, v: number, step: number, d: number): number => {
-    if (step > 0) return (v + 1 - pos) / d;
-    if (step < 0) return (v - pos) / d;
-    return Number.POSITIVE_INFINITY;
-  };
-
   let tMaxX = computeTMax(ox, vx, stepX, dx);
   let tMaxY = computeTMax(oy, vy, stepY, dy);
   let tMaxZ = computeTMax(oz, vz, stepZ, dz);
@@ -178,17 +229,18 @@ export function raycastVolume(
   // Use the exact slab axis that determined tEntry (guaranteed to have non-zero direction component!)
   let lastAxis = entryAxis >= 0 ? entryAxis : fallbackAxisFromDir(dx, dy, dz);
 
-  const maxIter = volume.sizeX + volume.sizeY + volume.sizeZ + 16;
+  const bricksX = volume.bricksX;
+  const bricksY = volume.bricksY;
+  const macrosX = volume.macrosX;
+  const macrosY = volume.macrosY;
+  const macroMask = volume.macroMask;
+  const indirection = volume.indirection;
+  const pool16 = volume.brickPool16;
+
+  const maxIter = sizeX + sizeY + sizeZ + 16;
   for (let iter = 0; iter < maxIter; iter++) {
     if (t > tLimit) break;
-    if (
-      vx < 0 ||
-      vy < 0 ||
-      vz < 0 ||
-      vx >= volume.sizeX ||
-      vy >= volume.sizeY ||
-      vz >= volume.sizeZ
-    ) {
+    if (vx < 0 || vy < 0 || vz < 0 || vx >= sizeX || vy >= sizeY || vz >= sizeZ) {
       break;
     }
 
@@ -200,7 +252,8 @@ export function raycastVolume(
     const mz = bz >>> 2;
 
     // Hierarchical skip 1: jump across entire 32^3 empty macro cell
-    if (!volume.isMacroNonEmpty(mx, my, mz)) {
+    const mBase = (mx + macrosX * (my + macrosY * mz)) << 1;
+    if ((macroMask[mBase] | macroMask[mBase + 1]) === 0) {
       const cellMinX = mx * MACRO_VOXEL_SIZE;
       const cellMinY = my * MACRO_VOXEL_SIZE;
       const cellMinZ = mz * MACRO_VOXEL_SIZE;
@@ -251,7 +304,8 @@ export function raycastVolume(
     }
 
     // Hierarchical skip 2: jump across entire 8^3 empty brick
-    if (!volume.isBrickNonEmpty(bx, by, bz)) {
+    const entry = indirection[bx + bricksX * (by + bricksY * bz)];
+    if (entry === CELL_EMPTY) {
       const bMinX = bx * BRICK_SIZE;
       const bMinY = by * BRICK_SIZE;
       const bMinZ = bz * BRICK_SIZE;
@@ -289,7 +343,13 @@ export function raycastVolume(
       continue;
     }
 
-    const matId = volume.getVoxel(vx, vy, vz);
+    const matId =
+      decodeCellKind(entry) === CELL_SOLID
+        ? decodeCellValue(entry)
+        : pool16[
+            decodeCellValue(entry) * BRICK_VOXEL_COUNT +
+              ((vx & BRICK_MASK) | ((vy & BRICK_MASK) << 3) | ((vz & BRICK_MASK) << 6))
+          ];
     const lightBase = matId * MATERIAL_TRANSMISSION_LUT_STRIDE;
     if (light && matId !== AIR_MATERIAL_ID && light.lut[lightBase + 3] > 0) {
       const chord = Math.max(0, Math.min(tMaxX, tMaxY, tMaxZ, tLimit) - t);
@@ -375,13 +435,16 @@ export function raycastPenetration(
   const dy = dirY / len;
   const dz = dirZ / len;
 
+  const sizeX = volume.sizeX;
+  const sizeY = volume.sizeY;
+  const sizeZ = volume.sizeZ;
+
   const ox = originMetersX * INV_VOXEL_SIZE;
   const oy = originMetersY * INV_VOXEL_SIZE;
   const oz = originMetersZ * INV_VOXEL_SIZE;
   const maxVoxDist = maxDistanceMeters * INV_VOXEL_SIZE;
 
-  const slab = intersectRayBox(ox, oy, oz, dx, dy, dz, volume.sizeX, volume.sizeY, volume.sizeZ);
-  if (!slab || slab[0] > maxVoxDist) {
+  if (!intersectRayBox(ox, oy, oz, dx, dy, dz, sizeX, sizeY, sizeZ) || slabTMin > maxVoxDist) {
     return {
       initialEnergy,
       remainingEnergy: initialEnergy,
@@ -395,12 +458,15 @@ export function raycastPenetration(
     };
   }
 
-  const tLimit = Math.min(slab[1], maxVoxDist);
-  let t = slab[0] > 0 ? slab[0] + 1e-5 : 0;
+  const tEntry = slabTMin;
+  const tExit = slabTMax;
+  const entryAxis = slabEntryAxis;
+  const tLimit = Math.min(tExit, maxVoxDist);
+  let t = tEntry > 0 ? tEntry + 1e-5 : 0;
 
-  let vx = Math.min(volume.sizeX - 1, Math.max(0, Math.floor(ox + dx * t)));
-  let vy = Math.min(volume.sizeY - 1, Math.max(0, Math.floor(oy + dy * t)));
-  let vz = Math.min(volume.sizeZ - 1, Math.max(0, Math.floor(oz + dz * t)));
+  let vx = Math.min(sizeX - 1, Math.max(0, Math.floor(ox + dx * t)));
+  let vy = Math.min(sizeY - 1, Math.max(0, Math.floor(oy + dy * t)));
+  let vz = Math.min(sizeZ - 1, Math.max(0, Math.floor(oz + dz * t)));
 
   const stepX = dx > 0 ? 1 : dx < 0 ? -1 : 0;
   const stepY = dy > 0 ? 1 : dy < 0 ? -1 : 0;
@@ -410,32 +476,137 @@ export function raycastPenetration(
   const tDeltaY = stepY !== 0 ? Math.abs(1 / dy) : Number.POSITIVE_INFINITY;
   const tDeltaZ = stepZ !== 0 ? Math.abs(1 / dz) : Number.POSITIVE_INFINITY;
 
-  let tMaxX =
-    stepX > 0 ? (vx + 1 - ox) / dx : stepX < 0 ? (vx - ox) / dx : Number.POSITIVE_INFINITY;
-  let tMaxY =
-    stepY > 0 ? (vy + 1 - oy) / dy : stepY < 0 ? (vy - oy) / dy : Number.POSITIVE_INFINITY;
-  let tMaxZ =
-    stepZ > 0 ? (vz + 1 - oz) / dz : stepZ < 0 ? (vz - oz) / dz : Number.POSITIVE_INFINITY;
+  let tMaxX = computeTMax(ox, vx, stepX, dx);
+  let tMaxY = computeTMax(oy, vy, stepY, dy);
+  let tMaxZ = computeTMax(oz, vz, stepZ, dz);
 
   let energy = initialEnergy;
-  let lastAxis = slab[2] >= 0 ? slab[2] : fallbackAxisFromDir(dx, dy, dz);
+  let lastAxis = entryAxis >= 0 ? entryAxis : fallbackAxisFromDir(dx, dy, dz);
   const segments: PenetrationSegment[] = [];
   let activeSeg: PenetrationSegment | null = null;
 
-  const maxIter = volume.sizeX + volume.sizeY + volume.sizeZ + 16;
+  const bricksX = volume.bricksX;
+  const bricksY = volume.bricksY;
+  const macrosX = volume.macrosX;
+  const macrosY = volume.macrosY;
+  const macroMask = volume.macroMask;
+  const indirection = volume.indirection;
+  const pool16 = volume.brickPool16;
+  const decayLut = registry.getCpuTables().penetrationDecay;
+  const decayLutLen = decayLut.length;
+
+  const maxIter = sizeX + sizeY + sizeZ + 16;
   for (let iter = 0; iter < maxIter && t <= tLimit; iter++) {
-    if (
-      vx < 0 ||
-      vy < 0 ||
-      vz < 0 ||
-      vx >= volume.sizeX ||
-      vy >= volume.sizeY ||
-      vz >= volume.sizeZ
-    ) {
+    if (vx < 0 || vy < 0 || vz < 0 || vx >= sizeX || vy >= sizeY || vz >= sizeZ) {
       break;
     }
 
-    const matId = volume.getVoxel(vx, vy, vz);
+    const bx = vx >>> BRICK_SHIFT;
+    const by = vy >>> BRICK_SHIFT;
+    const bz = vz >>> BRICK_SHIFT;
+    const mx = bx >>> 2;
+    const my = by >>> 2;
+    const mz = bz >>> 2;
+
+    const mBase = (mx + macrosX * (my + macrosY * mz)) << 1;
+    if ((macroMask[mBase] | macroMask[mBase + 1]) === 0) {
+      activeSeg = null;
+      const cellMinX = mx * MACRO_VOXEL_SIZE;
+      const cellMinY = my * MACRO_VOXEL_SIZE;
+      const cellMinZ = mz * MACRO_VOXEL_SIZE;
+      const exitX =
+        stepX > 0
+          ? (cellMinX + MACRO_VOXEL_SIZE - ox) / dx
+          : stepX < 0
+            ? (cellMinX - ox) / dx
+            : Number.POSITIVE_INFINITY;
+      const exitY =
+        stepY > 0
+          ? (cellMinY + MACRO_VOXEL_SIZE - oy) / dy
+          : stepY < 0
+            ? (cellMinY - oy) / dy
+            : Number.POSITIVE_INFINITY;
+      const exitZ =
+        stepZ > 0
+          ? (cellMinZ + MACRO_VOXEL_SIZE - oz) / dz
+          : stepZ < 0
+            ? (cellMinZ - oz) / dz
+            : Number.POSITIVE_INFINITY;
+
+      const minExit = Math.min(exitX, exitY, exitZ);
+      t = minExit;
+      const crossX = exitX <= minExit + TIE_EPS;
+      const crossY = exitY <= minExit + TIE_EPS;
+      const crossZ = exitZ <= minExit + TIE_EPS;
+      lastAxis = crossX ? 0 : crossY ? 1 : 2;
+      vx = crossX
+        ? stepX > 0
+          ? cellMinX + MACRO_VOXEL_SIZE
+          : cellMinX - 1
+        : Math.floor(ox + dx * (t + 1e-5));
+      vy = crossY
+        ? stepY > 0
+          ? cellMinY + MACRO_VOXEL_SIZE
+          : cellMinY - 1
+        : Math.floor(oy + dy * (t + 1e-5));
+      vz = crossZ
+        ? stepZ > 0
+          ? cellMinZ + MACRO_VOXEL_SIZE
+          : cellMinZ - 1
+        : Math.floor(oz + dz * (t + 1e-5));
+      tMaxX = computeTMax(ox, vx, stepX, dx);
+      tMaxY = computeTMax(oy, vy, stepY, dy);
+      tMaxZ = computeTMax(oz, vz, stepZ, dz);
+      continue;
+    }
+
+    const entry = indirection[bx + bricksX * (by + bricksY * bz)];
+    if (entry === CELL_EMPTY) {
+      activeSeg = null;
+      const bMinX = bx * BRICK_SIZE;
+      const bMinY = by * BRICK_SIZE;
+      const bMinZ = bz * BRICK_SIZE;
+      const exitX =
+        stepX > 0
+          ? (bMinX + BRICK_SIZE - ox) / dx
+          : stepX < 0
+            ? (bMinX - ox) / dx
+            : Number.POSITIVE_INFINITY;
+      const exitY =
+        stepY > 0
+          ? (bMinY + BRICK_SIZE - oy) / dy
+          : stepY < 0
+            ? (bMinY - oy) / dy
+            : Number.POSITIVE_INFINITY;
+      const exitZ =
+        stepZ > 0
+          ? (bMinZ + BRICK_SIZE - oz) / dz
+          : stepZ < 0
+            ? (bMinZ - oz) / dz
+            : Number.POSITIVE_INFINITY;
+
+      const minExit = Math.min(exitX, exitY, exitZ);
+      t = minExit;
+      const crossX = exitX <= minExit + TIE_EPS;
+      const crossY = exitY <= minExit + TIE_EPS;
+      const crossZ = exitZ <= minExit + TIE_EPS;
+      lastAxis = crossX ? 0 : crossY ? 1 : 2;
+      vx = crossX ? (stepX > 0 ? bMinX + BRICK_SIZE : bMinX - 1) : Math.floor(ox + dx * (t + 1e-5));
+      vy = crossY ? (stepY > 0 ? bMinY + BRICK_SIZE : bMinY - 1) : Math.floor(oy + dy * (t + 1e-5));
+      vz = crossZ ? (stepZ > 0 ? bMinZ + BRICK_SIZE : bMinZ - 1) : Math.floor(oz + dz * (t + 1e-5));
+      tMaxX = computeTMax(ox, vx, stepX, dx);
+      tMaxY = computeTMax(oy, vy, stepY, dy);
+      tMaxZ = computeTMax(oz, vz, stepZ, dz);
+      continue;
+    }
+
+    const matId =
+      decodeCellKind(entry) === CELL_SOLID
+        ? decodeCellValue(entry)
+        : pool16[
+            decodeCellValue(entry) * BRICK_VOXEL_COUNT +
+              ((vx & BRICK_MASK) | ((vy & BRICK_MASK) << 3) | ((vz & BRICK_MASK) << 6))
+          ];
 
     const nextT = Math.min(tMaxX, tMaxY, tMaxZ);
     const crossX = tMaxX <= nextT + TIE_EPS;
@@ -451,7 +622,8 @@ export function raycastPenetration(
 
     if (chordVoxels > 1e-9) {
       if (matId !== AIR_MATERIAL_ID) {
-        const decayPerVoxel = registry.get(matId)?.penetrationDecay ?? 15;
+        const decayPerVoxel =
+          matId < decayLutLen ? decayLut[matId] : (registry.get(matId)?.penetrationDecay ?? 15);
         const cost = decayPerVoxel * chordVoxels;
 
         if (!activeSeg || activeSeg.materialId !== matId) {

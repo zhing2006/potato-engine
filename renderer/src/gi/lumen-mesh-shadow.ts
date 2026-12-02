@@ -83,38 +83,40 @@ export function sampleMeshSunShadow(
     const v = dot(p, ctx.uMeshShadowAxisY.xyz).add(ctx.uMeshShadowAxisY.w);
     If(
       u
-        .greaterThan(0.0)
-        .and(u.lessThan(1.0))
-        .and(v.greaterThan(0.0))
-        .and(v.lessThan(1.0))
+        .greaterThan(ctx.uMeshShadowUvBounds.x)
+        .and(u.lessThan(ctx.uMeshShadowUvBounds.z))
+        .and(v.greaterThan(ctx.uMeshShadowUvBounds.y))
+        .and(v.lessThan(ctx.uMeshShadowUvBounds.w))
         .and(viewDist.lessThan(fadeEnd)),
       () => {
         // Distance from the shadow camera's plane, as the map stores it; a caster is nearer than the point
         const depth = ctx.uMeshShadowDepth.w
           .sub(dot(p, ctx.uMeshShadowDepth.xyz))
           .sub(texelMeters.add(0.001));
-        const fx = u.mul(size).sub(0.5);
-        const fy = v.mul(size).sub(0.5);
-        const tx = fract(fx);
-        const ty = fract(fy);
-        const x0 = floor(fx).sub(1.0);
-        const y0 = floor(fy).sub(1.0);
-        const maxTexel = size.sub(1.0);
-        const wx = [float(1.0).sub(tx), float(1.0), float(1.0), tx];
-        const wy = [float(1.0).sub(ty), float(1.0), float(1.0), ty];
-        const sum = float(0.0).toVar();
-        for (let j = 0; j < 4; j++) {
-          const y = y0.add(j).clamp(0.0, maxTexel).toInt();
-          for (let i = 0; i < 4; i++) {
-            const x = x0.add(i).clamp(0.0, maxTexel).toInt();
-            const stored = textureLoad(ctx.meshShadowTex, ivec2(x, y)).x;
-            // 0 is where no caster was drawn
-            const occluded = stored.greaterThan(0.0).and(stored.lessThan(depth)).toFloat();
-            sum.addAssign(wx[i].mul(wy[j]).mul(float(1.0).sub(occluded)));
+        If(depth.greaterThan(MESH_SHADOW_CAMERA_GAP_METERS * 0.5), () => {
+          const fx = u.mul(size).sub(0.5);
+          const fy = v.mul(size).sub(0.5);
+          const tx = fract(fx);
+          const ty = fract(fy);
+          const x0 = floor(fx).sub(1.0);
+          const y0 = floor(fy).sub(1.0);
+          const maxTexel = size.sub(1.0);
+          const wx = [float(1.0).sub(tx), float(1.0), float(1.0), tx];
+          const wy = [float(1.0).sub(ty), float(1.0), float(1.0), ty];
+          const sum = float(0.0).toVar();
+          for (let j = 0; j < 4; j++) {
+            const y = y0.add(j).clamp(0.0, maxTexel).toInt();
+            for (let i = 0; i < 4; i++) {
+              const x = x0.add(i).clamp(0.0, maxTexel).toInt();
+              const stored = textureLoad(ctx.meshShadowTex, ivec2(x, y)).x;
+              // 0 is where no caster was drawn
+              const occluded = stored.greaterThan(0.0).and(stored.lessThan(depth)).toFloat();
+              sum.addAssign(wx[i].mul(wy[j]).mul(float(1.0).sub(occluded)));
+            }
           }
-        }
-        const fade = smoothstep(fadeStart, fadeEnd, viewDist);
-        lit.assign(sum.div(9.0).add(fade.mul(float(1.0).sub(sum.div(9.0)))));
+          const fade = smoothstep(fadeStart, fadeEnd, viewDist);
+          lit.assign(sum.div(9.0).add(fade.mul(float(1.0).sub(sum.div(9.0)))));
+        });
       },
     );
   });
@@ -317,7 +319,9 @@ export class MeshSunShadowMap {
 
       const instanced = mesh as InstancedMesh;
       const geometry = mesh.geometry;
-      key.push(mesh.id, geometry.id, ...mesh.matrixWorld.elements);
+      key.push(mesh.id, geometry.id);
+      const elems = mesh.matrixWorld.elements;
+      for (let e = 0; e < 16; e++) key.push(elems[e]);
       // What part of the geometry is drawn, and which vertex and index buffers, edited how often
       key.push(geometry.drawRange.start, geometry.drawRange.count);
       pushAttributeKey(key, position);
@@ -344,8 +348,8 @@ export class MeshSunShadowMap {
     // Snapped so that the texels stay put on the ground while the camera moves
     const centerX = Math.round((minX + maxX) / 2 / texel) * texel;
     const centerY = Math.round((minY + maxY) / 2 / texel) * texel;
-    const plane = maxZ + MESH_SHADOW_CAMERA_GAP_METERS;
-    const far = plane - minZ + MESH_SHADOW_CAMERA_GAP_METERS * 0.5;
+    const plane = Math.ceil((maxZ + MESH_SHADOW_CAMERA_GAP_METERS) * 2) * 0.5;
+    const far = Math.ceil((plane - minZ + MESH_SHADOW_CAMERA_GAP_METERS * 0.5) * 2) * 0.5;
     key.push(_dir.x, _dir.y, _dir.z, side, centerX, centerY, plane, far);
 
     _origin
@@ -373,6 +377,12 @@ export class MeshSunShadowMap {
     u.uMeshShadowAxisY.value.set(-_up.x / side, -_up.y / side, -_up.z / side, 0.5 + centerY / side);
     u.uMeshShadowDepth.value.set(_dir.x, _dir.y, _dir.z, plane);
     u.uMeshShadowParams.value.y = texel;
+    const uvPad = 2.5 / MESH_SHADOW_MAP_SIZE;
+    const uMin = Math.max(0, 0.5 + (minX - centerX) / side - uvPad);
+    const uMax = Math.min(1, 0.5 + (maxX - centerX) / side + uvPad);
+    const vMin = Math.max(0, 0.5 - (maxY - centerY) / side - uvPad);
+    const vMax = Math.min(1, 0.5 - (minY - centerY) / side + uvPad);
+    u.uMeshShadowUvBounds.value.set(uMin, vMin, uMax, vMax);
     return true;
   }
 }

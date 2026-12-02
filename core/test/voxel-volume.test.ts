@@ -141,4 +141,35 @@ describe.concurrent('VoxelVolume sparse storage & CSG invariants', () => {
     expect(target.uvOriginVoxel).toEqual([5, 0, 3]);
     expect(target.consumeDirtyChunks()).toContain(target.chunkIndex(0, 0, 0));
   });
+
+  test('tracks dirtyBoundsBrick for in-place mixed-brick edits and grows batch lists beyond 256 bricks', () => {
+    const vol = new VoxelVolume({ sizeX: 64, sizeY: 64, sizeZ: 64, chunkSize: 16 });
+    // Create a mixed brick at (2, 1, 3) and drain its initial GPU sync state
+    vol.setVoxel(16, 8, 24, 1);
+    vol.setVoxel(17, 8, 24, 1);
+    const initial = vol.consumeGpuSyncDirty();
+    expect(initial.dirtyBoundsBrick).toEqual([2, 1, 3, 2, 1, 3]);
+
+    // In-place edit keeps the brick CELL_MIXED (no indirection change) yet must still report dirty bounds
+    vol.setVoxel(17, 8, 24, 0);
+    const inPlace = vol.consumeGpuSyncDirty();
+    expect(inPlace.dirtyBrickIndices).toEqual([]);
+    expect(inPlace.dirtyBrickSlots.length).toBe(1);
+    expect(inPlace.dirtyBoundsBrick).toEqual([2, 1, 3, 2, 1, 3]);
+
+    // Batch edit touching >256 bricks grows the dynamic touched list without losing collapse tracking
+    vol.batchEdit(() => {
+      for (let bz = 0; bz < 8; bz++) {
+        for (let by = 0; by < 8; by++) {
+          for (let bx = 0; bx < 5; bx++) {
+            vol.setVoxel(bx * 8 + 1, by * 8 + 1, bz * 8 + 1, 2);
+            vol.setVoxel(bx * 8 + 1, by * 8 + 1, bz * 8 + 1, 0);
+          }
+        }
+      }
+    });
+    expect(vol.allocatedBrickSlots).toBe(1);
+    const afterBatch = vol.consumeGpuSyncDirty();
+    expect(afterBatch.dirtyBoundsBrick).toEqual([0, 0, 0, 4, 7, 7]);
+  });
 });

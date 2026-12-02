@@ -49,19 +49,18 @@ export function fillBox(
         if (fullX && fullY && fullZ) {
           volume.fillBrickUniform(bx, by, bz, materialId);
         } else {
-          const sx0 = Math.max(x0, bMinX);
-          const sx1 = Math.min(x1, bMaxX);
-          const sy0 = Math.max(y0, bMinY);
-          const sy1 = Math.min(y1, bMaxY);
-          const sz0 = Math.max(z0, bMinZ);
-          const sz1 = Math.min(z1, bMaxZ);
-          for (let z = sz0; z <= sz1; z++) {
-            for (let y = sy0; y <= sy1; y++) {
-              for (let x = sx0; x <= sx1; x++) {
-                volume.setVoxel(x, y, z, materialId);
-              }
-            }
-          }
+          volume.fillBrickSubBox(
+            bx,
+            by,
+            bz,
+            Math.max(x0, bMinX) - bMinX,
+            Math.max(y0, bMinY) - bMinY,
+            Math.max(z0, bMinZ) - bMinZ,
+            Math.min(x1, bMaxX) - bMinX,
+            Math.min(y1, bMaxY) - bMinY,
+            Math.min(z1, bMaxZ) - bMinZ,
+            materialId,
+          );
         }
       }
     }

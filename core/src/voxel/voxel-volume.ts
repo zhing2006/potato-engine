@@ -36,6 +36,8 @@ export interface DirtyVolumeState {
   dirtyBrickIndices: number[];
   dirtyBrickSlots: number[];
   dirtyMacroIndices: number[];
+  /** Inclusive brick bounds `[minBX, minBY, minBZ, maxBX, maxBY, maxBZ]` of all edited bricks, including in-place mixed-brick edits. */
+  dirtyBoundsBrick: [number, number, number, number, number, number] | null;
   brickPoolResized: boolean;
 }
 
@@ -83,9 +85,19 @@ export class VoxelVolume {
   private readonly dirtyBricks = new Set<number>();
   private readonly dirtyBrickSlots = new Set<number>();
   private readonly dirtyMacros = new Set<number>();
-  private readonly dirtyMeshingChunks = new Set<number>();
+  private dirtyMinBX = 0x7fffffff;
+  private dirtyMinBY = 0x7fffffff;
+  private dirtyMinBZ = 0x7fffffff;
+  private dirtyMaxBX = -1;
+  private dirtyMaxBY = -1;
+  private dirtyMaxBZ = -1;
+  private readonly dirtyChunkMask: Uint8Array;
+  private readonly dirtyChunkList: number[] = [];
   private poolResizedSinceSync = false;
-  private batchTouchedBricks: Set<number> | null = null;
+  private batchActive = false;
+  private batchTouchedBits: Uint32Array | null = null;
+  private batchTouchedList: Int32Array | null = null;
+  private batchTouchedCount = 0;
 
   constructor(options: VoxelVolumeOptions) {
     this.chunkSize = options.chunkSize ?? 32;
@@ -112,6 +124,7 @@ export class VoxelVolume {
 
     this.indirection = new Uint32Array(this.bricksX * this.bricksY * this.bricksZ);
     this.macroMask = new Uint32Array(this.macrosX * this.macrosY * this.macrosZ * 2);
+    this.dirtyChunkMask = new Uint8Array(this.chunksX * this.chunksY * this.chunksZ);
 
     this.brickCapacity = Math.min(
       this.maxBricks,
@@ -246,6 +259,7 @@ export class VoxelVolume {
       this.setMacroBit(bx, by, bz, true);
       this.dirtyBricks.add(bIdx);
       this.dirtyBrickSlots.add(slot);
+      this.markDirtyBrickBounds(bx, by, bz);
       this.markChunksForVoxel(x, y, z);
       return true;
     }
@@ -261,6 +275,7 @@ export class VoxelVolume {
       this.indirection[bIdx] = encodeMixedCell(slot);
       this.dirtyBricks.add(bIdx);
       this.dirtyBrickSlots.add(slot);
+      this.markDirtyBrickBounds(bx, by, bz);
       this.markChunksForVoxel(x, y, z);
       return true;
     }
@@ -273,15 +288,61 @@ export class VoxelVolume {
     if (prevMat === mat) return false;
     this.brickPool16[base + localIdx] = mat;
     this.dirtyBrickSlots.add(slot);
+    this.markDirtyBrickBounds(bx, by, bz);
     this.markChunksForVoxel(x, y, z);
 
     // Opportunistic collapse when clearing or potentially homogenizing
-    if (this.batchTouchedBricks) {
-      this.batchTouchedBricks.add(bIdx);
+    if (this.batchActive) {
+      this.touchBatchBrick(bIdx);
     } else {
       this.tryCollapseMixedBrick(bx, by, bz, bIdx, slot);
     }
     return true;
+  }
+
+  private markDirtyBrickBounds(bx: number, by: number, bz: number): void {
+    if (bx < this.dirtyMinBX) this.dirtyMinBX = bx;
+    if (by < this.dirtyMinBY) this.dirtyMinBY = by;
+    if (bz < this.dirtyMinBZ) this.dirtyMinBZ = bz;
+    if (bx > this.dirtyMaxBX) this.dirtyMaxBX = bx;
+    if (by > this.dirtyMaxBY) this.dirtyMaxBY = by;
+    if (bz > this.dirtyMaxBZ) this.dirtyMaxBZ = bz;
+  }
+
+  private ensureBatchTouched(): Uint32Array {
+    if (!this.batchTouchedBits) {
+      this.batchTouchedBits = new Uint32Array((this.indirection.length + 31) >>> 5);
+      this.batchTouchedList = new Int32Array(256);
+    }
+    return this.batchTouchedBits;
+  }
+
+  private pushBatchTouched(bIdx: number): void {
+    let list = this.batchTouchedList!;
+    if (this.batchTouchedCount === list.length) {
+      const next = new Int32Array(list.length * 2);
+      next.set(list);
+      this.batchTouchedList = next;
+      list = next;
+    }
+    list[this.batchTouchedCount++] = bIdx;
+  }
+
+  private touchBatchBrick(bIdx: number): void {
+    const bits = this.ensureBatchTouched();
+    const word = bIdx >>> 5;
+    const bit = (1 << (bIdx & 31)) >>> 0;
+    if ((bits[word] & bit) === 0) {
+      bits[word] |= bit;
+      this.pushBatchTouched(bIdx);
+    }
+  }
+
+  private markChunkDirty(cIdx: number): void {
+    if (this.dirtyChunkMask[cIdx] === 0) {
+      this.dirtyChunkMask[cIdx] = 1;
+      this.dirtyChunkList.push(cIdx);
+    }
   }
 
   /**
@@ -289,27 +350,32 @@ export class VoxelVolume {
    * runs once per touched brick afterwards instead of once per voxel. Final contents are identical.
    */
   batchEdit<T>(edit: () => T): T {
-    if (this.batchTouchedBricks) return edit();
-    const touched = new Set<number>();
-    this.batchTouchedBricks = touched;
+    if (this.batchActive) return edit();
+    this.batchActive = true;
     try {
       return edit();
     } finally {
       this.collapseBatchTouchedBricks();
-      this.batchTouchedBricks = null;
+      this.batchActive = false;
     }
   }
 
   private collapseBatchTouchedBricks(): void {
-    const touched = this.batchTouchedBricks;
-    if (!touched) return;
-    for (const bIdx of touched) {
-      const bx = bIdx % this.bricksX;
-      const rem = (bIdx - bx) / this.bricksX;
-      const by = rem % this.bricksY;
-      this.tryCollapseMixedBrick(bx, by, (rem - by) / this.bricksY, bIdx);
+    const count = this.batchTouchedCount;
+    if (count === 0) return;
+    const bits = this.batchTouchedBits!;
+    const list = this.batchTouchedList!;
+    const bricksX = this.bricksX;
+    const bricksY = this.bricksY;
+    for (let i = 0; i < count; i++) {
+      const bIdx = list[i];
+      bits[bIdx >>> 5] &= ~(1 << (bIdx & 31));
+      const bx = bIdx % bricksX;
+      const rem = (bIdx - bx) / bricksX;
+      const by = rem % bricksY;
+      this.tryCollapseMixedBrick(bx, by, (rem - by) / bricksY, bIdx);
     }
-    touched.clear();
+    this.batchTouchedCount = 0;
   }
 
   private isBrickOnChunkBoundary(bx: number, by: number, bz: number): boolean {
@@ -349,9 +415,9 @@ export class VoxelVolume {
     const indirection = this.indirection;
     let pool16 = this.brickPool16;
 
-    const ownBatch = this.batchTouchedBricks === null;
-    const touched = this.batchTouchedBricks ?? new Set<number>();
-    if (ownBatch) this.batchTouchedBricks = touched;
+    const ownBatch = !this.batchActive;
+    if (ownBatch) this.batchActive = true;
+    const bits = this.ensureBatchTouched();
 
     let lastBIdx = -1;
     let lastKind = CELL_EMPTY;
@@ -359,6 +425,7 @@ export class VoxelVolume {
     let lastBase = 0;
     let lastOnChunkEdge = false;
     let lastTouched = false;
+    let lastBoundsDirty = false;
 
     try {
       for (let i = 0; i < length; i++) {
@@ -374,13 +441,14 @@ export class VoxelVolume {
 
         if (bIdx !== lastBIdx) {
           lastBIdx = bIdx;
+          lastBoundsDirty = false;
           const entry = indirection[bIdx];
           lastKind = entry >>> 30;
           if (lastKind === CELL_MIXED) {
             lastSlot = entry & 0x3fffffff;
             lastBase = lastSlot * BRICK_VOXEL_COUNT;
             lastOnChunkEdge = this.isBrickOnChunkBoundary(bx, by, bz);
-            lastTouched = touched.has(bIdx);
+            lastTouched = (bits[bIdx >>> 5] & (1 << (bIdx & 31))) !== 0;
           } else if (lastKind === CELL_SOLID) {
             lastOnChunkEdge = this.isBrickOnChunkBoundary(bx, by, bz);
             lastTouched = false;
@@ -398,10 +466,12 @@ export class VoxelVolume {
           indirection[bIdx] = encodeMixedCell(slot);
           this.dirtyBricks.add(bIdx);
           this.dirtyBrickSlots.add(slot);
-          this.dirtyMeshingChunks.add(
+          this.markDirtyBrickBounds(bx, by, bz);
+          lastBoundsDirty = true;
+          this.markChunkDirty(
             this.chunkIndex(x >>> chunkShift, y >>> chunkShift, z >>> chunkShift),
           );
-          touched.add(bIdx);
+          this.touchBatchBrick(bIdx);
           lastKind = CELL_MIXED;
           lastSlot = slot;
           lastBase = base;
@@ -412,11 +482,15 @@ export class VoxelVolume {
         if (pool16[lastBase + localIdx] === AIR_MATERIAL_ID) continue;
         pool16[lastBase + localIdx] = AIR_MATERIAL_ID;
 
+        if (!lastBoundsDirty) {
+          this.markDirtyBrickBounds(bx, by, bz);
+          lastBoundsDirty = true;
+        }
         if (!lastTouched) {
-          touched.add(bIdx);
+          this.touchBatchBrick(bIdx);
           lastTouched = true;
           this.dirtyBrickSlots.add(lastSlot);
-          this.dirtyMeshingChunks.add(
+          this.markChunkDirty(
             this.chunkIndex(x >>> chunkShift, y >>> chunkShift, z >>> chunkShift),
           );
         }
@@ -436,7 +510,7 @@ export class VoxelVolume {
     } finally {
       if (ownBatch) {
         this.collapseBatchTouchedBricks();
-        this.batchTouchedBricks = null;
+        this.batchActive = false;
       }
     }
   }
@@ -468,9 +542,9 @@ export class VoxelVolume {
     let pool16 = this.brickPool16;
     let pool32 = this.brickPool32;
 
-    const ownBatch = this.batchTouchedBricks === null;
-    const touched = this.batchTouchedBricks ?? new Set<number>();
-    if (ownBatch) this.batchTouchedBricks = touched;
+    const ownBatch = !this.batchActive;
+    if (ownBatch) this.batchActive = true;
+    const bits = this.ensureBatchTouched();
 
     let lastBIdx = -1;
     let lastKind = CELL_EMPTY;
@@ -478,6 +552,7 @@ export class VoxelVolume {
     let lastBase = 0;
     let lastOnChunkEdge = false;
     let lastTouched = false;
+    let lastBoundsDirty = false;
 
     try {
       for (let i = 0; i < length; i++) {
@@ -494,13 +569,14 @@ export class VoxelVolume {
 
         if (bIdx !== lastBIdx) {
           lastBIdx = bIdx;
+          lastBoundsDirty = false;
           const entry = indirection[bIdx];
           lastKind = entry >>> 30;
           lastOnChunkEdge = this.isBrickOnChunkBoundary(bx, by, bz);
           if (lastKind === CELL_MIXED) {
             lastSlot = entry & 0x3fffffff;
             lastBase = lastSlot * BRICK_VOXEL_COUNT;
-            lastTouched = touched.has(bIdx);
+            lastTouched = (bits[bIdx >>> 5] & (1 << (bIdx & 31))) !== 0;
           } else {
             lastTouched = false;
           }
@@ -519,7 +595,9 @@ export class VoxelVolume {
           this.setMacroBit(bx, by, bz, true);
           this.dirtyBricks.add(bIdx);
           this.dirtyBrickSlots.add(slot);
-          this.dirtyMeshingChunks.add(
+          this.markDirtyBrickBounds(bx, by, bz);
+          lastBoundsDirty = true;
+          this.markChunkDirty(
             this.chunkIndex(x >>> chunkShift, y >>> chunkShift, z >>> chunkShift),
           );
           if (
@@ -533,7 +611,7 @@ export class VoxelVolume {
           ) {
             this.markChunksForVoxel(x, y, z);
           }
-          touched.add(bIdx);
+          this.touchBatchBrick(bIdx);
           lastKind = CELL_MIXED;
           lastSlot = slot;
           lastBase = base;
@@ -554,7 +632,9 @@ export class VoxelVolume {
           indirection[bIdx] = encodeMixedCell(slot);
           this.dirtyBricks.add(bIdx);
           this.dirtyBrickSlots.add(slot);
-          this.dirtyMeshingChunks.add(
+          this.markDirtyBrickBounds(bx, by, bz);
+          lastBoundsDirty = true;
+          this.markChunkDirty(
             this.chunkIndex(x >>> chunkShift, y >>> chunkShift, z >>> chunkShift),
           );
           if (
@@ -568,7 +648,7 @@ export class VoxelVolume {
           ) {
             this.markChunksForVoxel(x, y, z);
           }
-          touched.add(bIdx);
+          this.touchBatchBrick(bIdx);
           lastKind = CELL_MIXED;
           lastSlot = slot;
           lastBase = base;
@@ -581,11 +661,15 @@ export class VoxelVolume {
         if (pool16[lastBase + localIdx] === mat) continue;
         pool16[lastBase + localIdx] = mat;
 
+        if (!lastBoundsDirty) {
+          this.markDirtyBrickBounds(bx, by, bz);
+          lastBoundsDirty = true;
+        }
         if (!lastTouched) {
-          touched.add(bIdx);
+          this.touchBatchBrick(bIdx);
           lastTouched = true;
           this.dirtyBrickSlots.add(lastSlot);
-          this.dirtyMeshingChunks.add(
+          this.markChunkDirty(
             this.chunkIndex(x >>> chunkShift, y >>> chunkShift, z >>> chunkShift),
           );
         }
@@ -605,7 +689,7 @@ export class VoxelVolume {
     } finally {
       if (ownBatch) {
         this.collapseBatchTouchedBricks();
-        this.batchTouchedBricks = null;
+        this.batchActive = false;
       }
     }
   }
@@ -644,7 +728,148 @@ export class VoxelVolume {
     }
 
     this.dirtyBricks.add(bIdx);
+    this.markDirtyBrickBounds(bx, by, bz);
     this.markChunksForBrick(bx, by, bz);
+  }
+
+  /**
+   * Fast sub-brick box fill (`0 <= lx0 <= lx1 <= 7`, etc.) for CSG brushes: resolves `indirection[bIdx]`
+   * once, fills contiguous X spans via `TypedArray.fill`, updates dirty sets once, and collapses if uniform.
+   */
+  fillBrickSubBox(
+    bx: number,
+    by: number,
+    bz: number,
+    lx0: number,
+    ly0: number,
+    lz0: number,
+    lx1: number,
+    ly1: number,
+    lz1: number,
+    materialId: number,
+  ): void {
+    const mat = materialId & 0xffff;
+    const bIdx = this.brickIndex(bx, by, bz);
+    const entry = this.indirection[bIdx];
+    const kind = decodeCellKind(entry);
+
+    if (kind === CELL_EMPTY && mat === AIR_MATERIAL_ID) return;
+    if (kind === CELL_SOLID && decodeCellValue(entry) === mat) return;
+
+    let slot: number;
+    if (kind === CELL_EMPTY) {
+      slot = this.allocSlot();
+      this.brickPool32.fill(0, slot * BRICK_U32_COUNT, (slot + 1) * BRICK_U32_COUNT);
+      this.indirection[bIdx] = encodeMixedCell(slot);
+      this.setMacroBit(bx, by, bz, true);
+      this.dirtyBricks.add(bIdx);
+    } else if (kind === CELL_SOLID) {
+      const prevMat = decodeCellValue(entry);
+      slot = this.allocSlot();
+      const base = slot * BRICK_VOXEL_COUNT;
+      this.brickPool16.fill(prevMat, base, base + BRICK_VOXEL_COUNT);
+      this.indirection[bIdx] = encodeMixedCell(slot);
+      this.dirtyBricks.add(bIdx);
+    } else {
+      slot = decodeCellValue(entry);
+    }
+
+    const pool16 = this.brickPool16;
+    const base = slot * BRICK_VOXEL_COUNT;
+    let anyChanged = kind !== CELL_MIXED;
+    for (let lz = lz0; lz <= lz1; lz++) {
+      const zOff = base + (lz << 6);
+      for (let ly = ly0; ly <= ly1; ly++) {
+        const rowStart = zOff + (ly << 3) + lx0;
+        const rowEnd = zOff + (ly << 3) + lx1 + 1;
+        if (!anyChanged) {
+          for (let p = rowStart; p < rowEnd; p++) {
+            if (pool16[p] !== mat) {
+              anyChanged = true;
+              break;
+            }
+          }
+        }
+        if (anyChanged) {
+          pool16.fill(mat, rowStart, rowEnd);
+        }
+      }
+    }
+
+    if (!anyChanged) return;
+
+    this.dirtyBrickSlots.add(slot);
+    this.markDirtyBrickBounds(bx, by, bz);
+    this.markChunksForSubBrick(
+      (bx << BRICK_SHIFT) + lx0,
+      (by << BRICK_SHIFT) + ly0,
+      (bz << BRICK_SHIFT) + lz0,
+      (bx << BRICK_SHIFT) + lx1,
+      (by << BRICK_SHIFT) + ly1,
+      (bz << BRICK_SHIFT) + lz1,
+    );
+
+    if (this.batchActive) {
+      this.touchBatchBrick(bIdx);
+    } else {
+      this.tryCollapseMixedBrick(bx, by, bz, bIdx, slot);
+    }
+  }
+
+  /**
+   * Copies a 256-word (`8^3` x uint16) mixed brick payload directly into a brick cell, maintaining all
+   * `macroMask`, dirty flags, and uniform-collapse invariants in one shot (used by binary deserialization).
+   */
+  loadBrickMixedWords(
+    bx: number,
+    by: number,
+    bz: number,
+    words32: Uint32Array,
+    wordOffset: number,
+  ): void {
+    const bIdx = this.brickIndex(bx, by, bz);
+    const prev = this.indirection[bIdx];
+    const prevKind = decodeCellKind(prev);
+    const slot = prevKind === CELL_MIXED ? decodeCellValue(prev) : this.allocSlot();
+    this.brickPool32.set(
+      words32.subarray(wordOffset, wordOffset + BRICK_U32_COUNT),
+      slot * BRICK_U32_COUNT,
+    );
+    this.indirection[bIdx] = encodeMixedCell(slot);
+    this.setMacroBit(bx, by, bz, true);
+    this.dirtyBricks.add(bIdx);
+    this.dirtyBrickSlots.add(slot);
+    this.markDirtyBrickBounds(bx, by, bz);
+    this.markChunksForBrick(bx, by, bz);
+    this.tryCollapseMixedBrick(bx, by, bz, bIdx, slot);
+  }
+
+  /**
+   * Creates an exact, independent deep clone of this `VoxelVolume` via bulk `TypedArray` copies (~0.3ms).
+   */
+  clone(): VoxelVolume {
+    const copy = new VoxelVolume({
+      sizeX: this.sizeX,
+      sizeY: this.sizeY,
+      sizeZ: this.sizeZ,
+      chunkSize: this.chunkSize,
+      initialBrickCapacity: this.brickCapacity,
+      maxBricks: this.maxBricks,
+      uvOriginVoxel: [this._uvOriginVoxel[0], this._uvOriginVoxel[1], this._uvOriginVoxel[2]],
+    });
+    copy.indirection.set(this.indirection);
+    copy.macroMask.set(this.macroMask);
+    const usedWords = this.nextSlot * BRICK_U32_COUNT;
+    if (usedWords > 0) {
+      copy.brickPool32.set(this.brickPool32.subarray(0, usedWords));
+    }
+    copy.nextSlot = this.nextSlot;
+    copy.activeMixedBricks = this.activeMixedBricks;
+    for (let i = 0; i < this.freeSlots.length; i++) {
+      copy.freeSlots.push(this.freeSlots[i]);
+    }
+    copy.markAllNonEmptyChunksDirty();
+    return copy;
   }
 
   /** Checks if a mixed brick has become all-equal (air or solid) and reclaims its pool slot. */
@@ -672,6 +897,7 @@ export class VoxelVolume {
       this.setMacroBit(bx, by, bz, true);
     }
     this.dirtyBricks.add(resolvedIdx);
+    this.markDirtyBrickBounds(bx, by, bz);
     return true;
   }
 
@@ -718,22 +944,45 @@ export class VoxelVolume {
   }
 
   consumeDirtyChunks(): number[] {
-    if (this.dirtyMeshingChunks.size === 0) return [];
-    const out = Array.from(this.dirtyMeshingChunks);
-    this.dirtyMeshingChunks.clear();
+    const len = this.dirtyChunkList.length;
+    if (len === 0) return [];
+    const out = this.dirtyChunkList.slice();
+    const mask = this.dirtyChunkMask;
+    for (let i = 0; i < len; i++) {
+      mask[out[i]] = 0;
+    }
+    this.dirtyChunkList.length = 0;
     return out;
   }
 
   consumeGpuSyncDirty(): DirtyVolumeState {
+    const dirtyBoundsBrick: [number, number, number, number, number, number] | null =
+      this.dirtyMaxBX >= this.dirtyMinBX
+        ? [
+            this.dirtyMinBX,
+            this.dirtyMinBY,
+            this.dirtyMinBZ,
+            this.dirtyMaxBX,
+            this.dirtyMaxBY,
+            this.dirtyMaxBZ,
+          ]
+        : null;
     const out: DirtyVolumeState = {
       dirtyBrickIndices: Array.from(this.dirtyBricks),
       dirtyBrickSlots: Array.from(this.dirtyBrickSlots),
       dirtyMacroIndices: Array.from(this.dirtyMacros),
+      dirtyBoundsBrick,
       brickPoolResized: this.poolResizedSinceSync,
     };
     this.dirtyBricks.clear();
     this.dirtyBrickSlots.clear();
     this.dirtyMacros.clear();
+    this.dirtyMinBX = 0x7fffffff;
+    this.dirtyMinBY = 0x7fffffff;
+    this.dirtyMinBZ = 0x7fffffff;
+    this.dirtyMaxBX = -1;
+    this.dirtyMaxBY = -1;
+    this.dirtyMaxBZ = -1;
     this.poolResizedSinceSync = false;
     return out;
   }
@@ -822,7 +1071,7 @@ export class VoxelVolume {
     for (let ncz = minCz; ncz <= maxCz; ncz++) {
       for (let ncy = minCy; ncy <= maxCy; ncy++) {
         for (let ncx = minCx; ncx <= maxCx; ncx++) {
-          this.dirtyMeshingChunks.add(this.chunkIndex(ncx, ncy, ncz));
+          this.markChunkDirty(this.chunkIndex(ncx, ncy, ncz));
         }
       }
     }
@@ -891,6 +1140,7 @@ export class VoxelVolume {
             this.setMacroBit(bx, by, bz, true);
             this.dirtyBricks.add(bIdx);
             this.dirtyBrickSlots.add(dstSlot);
+            this.markDirtyBrickBounds(bx, by, bz);
             this.markChunksForBrick(bx, by, bz);
           }
         }
@@ -898,15 +1148,14 @@ export class VoxelVolume {
     }
   }
 
-  private markChunksForBrick(bx: number, by: number, bz: number): void {
-    const minX = bx * BRICK_SIZE;
-    const minY = by * BRICK_SIZE;
-    const minZ = bz * BRICK_SIZE;
-    const maxX = minX + BRICK_MASK;
-    const maxY = minY + BRICK_MASK;
-    const maxZ = minZ + BRICK_MASK;
-
-    // Expand by 1 voxel in all 3 dimensions so every face, edge, and corner AO neighbor chunk is invalidated
+  private markChunksForSubBrick(
+    minX: number,
+    minY: number,
+    minZ: number,
+    maxX: number,
+    maxY: number,
+    maxZ: number,
+  ): void {
     const minCx = Math.max(0, minX - 1) >>> this.chunkShift;
     const maxCx = Math.min(this.sizeX - 1, maxX + 1) >>> this.chunkShift;
     const minCy = Math.max(0, minY - 1) >>> this.chunkShift;
@@ -917,9 +1166,23 @@ export class VoxelVolume {
     for (let cz = minCz; cz <= maxCz; cz++) {
       for (let cy = minCy; cy <= maxCy; cy++) {
         for (let cx = minCx; cx <= maxCx; cx++) {
-          this.dirtyMeshingChunks.add(this.chunkIndex(cx, cy, cz));
+          this.markChunkDirty(this.chunkIndex(cx, cy, cz));
         }
       }
     }
+  }
+
+  private markChunksForBrick(bx: number, by: number, bz: number): void {
+    const minX = bx * BRICK_SIZE;
+    const minY = by * BRICK_SIZE;
+    const minZ = bz * BRICK_SIZE;
+    this.markChunksForSubBrick(
+      minX,
+      minY,
+      minZ,
+      minX + BRICK_MASK,
+      minY + BRICK_MASK,
+      minZ + BRICK_MASK,
+    );
   }
 }

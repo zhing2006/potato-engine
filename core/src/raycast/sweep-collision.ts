@@ -1,4 +1,15 @@
-import { AIR_MATERIAL_ID, INV_VOXEL_SIZE, VOXEL_SIZE_METERS } from '../constants.ts';
+import {
+  AIR_MATERIAL_ID,
+  BRICK_MASK,
+  BRICK_SHIFT,
+  BRICK_VOXEL_COUNT,
+  CELL_EMPTY,
+  CELL_SOLID,
+  decodeCellKind,
+  decodeCellValue,
+  INV_VOXEL_SIZE,
+  VOXEL_SIZE_METERS,
+} from '../constants.ts';
 import type { VoxelVolume } from '../voxel/voxel-volume.ts';
 
 export interface AABBBox {
@@ -41,24 +52,62 @@ export function overlapsSolidVoxels(
   maxY: number,
   maxZ: number,
 ): boolean {
-  const vx0 = Math.floor((minX + EPS) * INV_VOXEL_SIZE);
-  const vy0 = Math.floor((minY + EPS) * INV_VOXEL_SIZE);
-  const vz0 = Math.floor((minZ + EPS) * INV_VOXEL_SIZE);
-  const vx1 = Math.floor((maxX - EPS) * INV_VOXEL_SIZE);
-  const vy1 = Math.floor((maxY - EPS) * INV_VOXEL_SIZE);
-  const vz1 = Math.floor((maxZ - EPS) * INV_VOXEL_SIZE);
+  const vx0 = Math.max(0, Math.floor((minX + EPS) * INV_VOXEL_SIZE));
+  const vy0 = Math.max(0, Math.floor((minY + EPS) * INV_VOXEL_SIZE));
+  const vz0 = Math.max(0, Math.floor((minZ + EPS) * INV_VOXEL_SIZE));
+  const vx1 = Math.min(volume.sizeX - 1, Math.floor((maxX - EPS) * INV_VOXEL_SIZE));
+  const vy1 = Math.min(volume.sizeY - 1, Math.floor((maxY - EPS) * INV_VOXEL_SIZE));
+  const vz1 = Math.min(volume.sizeZ - 1, Math.floor((maxZ - EPS) * INV_VOXEL_SIZE));
+  if (vx0 > vx1 || vy0 > vy1 || vz0 > vz1) return false;
 
-  for (let z = vz0; z <= vz1; z++) {
-    for (let y = vy0; y <= vy1; y++) {
-      for (let x = vx0; x <= vx1; x++) {
-        if (volume.getVoxel(x, y, z) !== AIR_MATERIAL_ID) {
-          return true;
+  const indirection = volume.indirection;
+  const pool16 = volume.brickPool16;
+  const bricksX = volume.bricksX;
+  const bricksY = volume.bricksY;
+
+  const bx0 = vx0 >>> BRICK_SHIFT;
+  const by0 = vy0 >>> BRICK_SHIFT;
+  const bz0 = vz0 >>> BRICK_SHIFT;
+  const bx1 = vx1 >>> BRICK_SHIFT;
+  const by1 = vy1 >>> BRICK_SHIFT;
+  const bz1 = vz1 >>> BRICK_SHIFT;
+
+  for (let by = by0; by <= by1; by++) {
+    const ly0 = by === by0 ? vy0 & BRICK_MASK : 0;
+    const ly1 = by === by1 ? vy1 & BRICK_MASK : 7;
+    for (let bz = bz0; bz <= bz1; bz++) {
+      const lz0 = bz === bz0 ? vz0 & BRICK_MASK : 0;
+      const lz1 = bz === bz1 ? vz1 & BRICK_MASK : 7;
+      const bRow = bricksX * (by + bricksY * bz);
+      for (let bx = bx0; bx <= bx1; bx++) {
+        const entry = indirection[bRow + bx];
+        if (entry === CELL_EMPTY) continue;
+        if (decodeCellKind(entry) === CELL_SOLID) {
+          if (decodeCellValue(entry) !== AIR_MATERIAL_ID) return true;
+          continue;
+        }
+        const base = decodeCellValue(entry) * BRICK_VOXEL_COUNT;
+        const lx0 = bx === bx0 ? vx0 & BRICK_MASK : 0;
+        const lx1 = bx === bx1 ? vx1 & BRICK_MASK : 7;
+        for (let ly = ly0; ly <= ly1; ly++) {
+          const yOff = base + (ly << 3);
+          for (let lz = lz0; lz <= lz1; lz++) {
+            const yzOff = yOff + (lz << 6);
+            for (let lx = lx0; lx <= lx1; lx++) {
+              if (pool16[yzOff + lx] !== AIR_MATERIAL_ID) {
+                return true;
+              }
+            }
+          }
         }
       }
     }
   }
   return false;
 }
+
+let sweepOutPos = 0;
+let sweepOutBlocked = false;
 
 function sweepSingleAxis(
   volume: VoxelVolume,
@@ -70,13 +119,18 @@ function sweepSingleAxis(
   hz: number,
   axis: 0 | 1 | 2,
   delta: number,
-): { pos: number; blocked: boolean } {
+): void {
+  const startPos = axis === 0 ? cx : axis === 1 ? cy : cz;
   if (Math.abs(delta) < 1e-9) {
-    return { pos: axis === 0 ? cx : axis === 1 ? cy : cz, blocked: false };
+    sweepOutPos = startPos;
+    sweepOutBlocked = false;
+    return;
   }
 
-  const center = [cx, cy, cz];
-  const half = [hx, hy, hz];
+  let c0 = cx;
+  let c1 = cy;
+  let c2 = cz;
+  const hAxis = axis === 0 ? hx : axis === 1 ? hy : hz;
   const sign = delta > 0 ? 1 : -1;
 
   // Sub-step by at most half a voxel (0.05m) to prevent tunneling at high speed
@@ -85,33 +139,30 @@ function sweepSingleAxis(
   const stepDelta = delta / steps;
 
   for (let s = 0; s < steps; s++) {
-    const candidate = center[axis] + stepDelta;
-    const prev = center[axis];
-    center[axis] = candidate;
+    const prev = axis === 0 ? c0 : axis === 1 ? c1 : c2;
+    const candidate = prev + stepDelta;
+    if (axis === 0) c0 = candidate;
+    else if (axis === 1) c1 = candidate;
+    else c2 = candidate;
 
-    const minX = center[0] - half[0];
-    const maxX = center[0] + half[0];
-    const minY = center[1] - half[1];
-    const maxY = center[1] + half[1];
-    const minZ = center[2] - half[2];
-    const maxZ = center[2] + half[2];
-
-    if (overlapsSolidVoxels(volume, minX, minY, minZ, maxX, maxY, maxZ)) {
+    if (overlapsSolidVoxels(volume, c0 - hx, c1 - hy, c2 - hz, c0 + hx, c1 + hy, c2 + hz)) {
       // Snap tightly against the blocking voxel plane
       if (sign > 0) {
-        const leadingVox = Math.floor((candidate + half[axis] - EPS) * INV_VOXEL_SIZE);
-        const snapped = leadingVox * VOXEL_SIZE_METERS - half[axis] - EPS;
-        center[axis] = Math.max(prev, snapped);
+        const leadingVox = Math.floor((candidate + hAxis - EPS) * INV_VOXEL_SIZE);
+        const snapped = leadingVox * VOXEL_SIZE_METERS - hAxis - EPS;
+        sweepOutPos = Math.max(prev, snapped);
       } else {
-        const leadingVox = Math.floor((candidate - half[axis] + EPS) * INV_VOXEL_SIZE);
-        const snapped = (leadingVox + 1) * VOXEL_SIZE_METERS + half[axis] + EPS;
-        center[axis] = Math.min(prev, snapped);
+        const leadingVox = Math.floor((candidate - hAxis + EPS) * INV_VOXEL_SIZE);
+        const snapped = (leadingVox + 1) * VOXEL_SIZE_METERS + hAxis + EPS;
+        sweepOutPos = Math.min(prev, snapped);
       }
-      return { pos: center[axis], blocked: true };
+      sweepOutBlocked = true;
+      return;
     }
   }
 
-  return { pos: center[axis], blocked: false };
+  sweepOutPos = axis === 0 ? c0 : axis === 1 ? c1 : c2;
+  sweepOutBlocked = false;
 }
 
 /**
@@ -139,12 +190,12 @@ export function moveSweptAABB(
 
   // 1. Vertical sweep first so grounded state is accurate before horizontal motion
   const dy = velY * dt;
-  const resY = sweepSingleAxis(volume, cx, cy, cz, hx, hy, hz, 1, dy);
-  cy = resY.pos;
+  sweepSingleAxis(volume, cx, cy, cz, hx, hy, hz, 1, dy);
+  cy = sweepOutPos;
   let startedGrounded = false;
   let hitCeiling = false;
 
-  if (resY.blocked) {
+  if (sweepOutBlocked) {
     if (dy < 0) startedGrounded = true;
     else if (dy > 0) hitCeiling = true;
     outVy = 0;
@@ -165,52 +216,49 @@ export function moveSweptAABB(
   const dx = velX * dt;
   const dz = velZ * dt;
 
-  const baseResX = sweepSingleAxis(volume, cx, cy, cz, hx, hy, hz, 0, dx);
-  const afterX = baseResX.pos;
-  const baseResZ = sweepSingleAxis(volume, afterX, cy, cz, hx, hy, hz, 2, dz);
-  const afterZ = baseResZ.pos;
+  sweepSingleAxis(volume, cx, cy, cz, hx, hy, hz, 0, dx);
+  const afterX = sweepOutPos;
+  const baseBlockedX = sweepOutBlocked;
+  sweepSingleAxis(volume, afterX, cy, cz, hx, hy, hz, 2, dz);
+  const afterZ = sweepOutPos;
+  const baseBlockedZ = sweepOutBlocked;
 
   let finalX = afterX;
   let finalY = cy;
   let finalZ = afterZ;
-  let blockedX = baseResX.blocked;
-  let blockedZ = baseResZ.blocked;
+  let blockedX = baseBlockedX;
+  let blockedZ = baseBlockedZ;
   let steppedHeightMeters = 0;
 
   // 3. Auto-step over <= maxStep rubble/stairs when grounded and horizontally blocked
   if (startedGrounded && maxStep > 0 && (blockedX || blockedZ)) {
-    const upRes = sweepSingleAxis(volume, cx, cy, cz, hx, hy, hz, 1, maxStep);
-    const liftedY = upRes.pos;
+    sweepSingleAxis(volume, cx, cy, cz, hx, hy, hz, 1, maxStep);
+    const liftedY = sweepOutPos;
     if (liftedY > cy + 0.01) {
-      const stepResX = sweepSingleAxis(volume, cx, liftedY, cz, hx, hy, hz, 0, dx);
-      const stepResZ = sweepSingleAxis(volume, stepResX.pos, liftedY, cz, hx, hy, hz, 2, dz);
+      sweepSingleAxis(volume, cx, liftedY, cz, hx, hy, hz, 0, dx);
+      const stepXPos = sweepOutPos;
+      const stepXBlocked = sweepOutBlocked;
+      sweepSingleAxis(volume, stepXPos, liftedY, cz, hx, hy, hz, 2, dz);
+      const stepZPos = sweepOutPos;
+      const stepZBlocked = sweepOutBlocked;
       const baseHorizDist2 = (afterX - cx) ** 2 + (afterZ - cz) ** 2;
-      const stepHorizDist2 = (stepResX.pos - cx) ** 2 + (stepResZ.pos - cz) ** 2;
+      const stepHorizDist2 = (stepXPos - cx) ** 2 + (stepZPos - cz) ** 2;
 
-      const clearedBlockedAxis = (blockedX && !stepResX.blocked) || (blockedZ && !stepResZ.blocked);
+      const clearedBlockedAxis = (blockedX && !stepXBlocked) || (blockedZ && !stepZBlocked);
       if (
         stepHorizDist2 > baseHorizDist2 + 1e-9 ||
         (clearedBlockedAxis && stepHorizDist2 >= baseHorizDist2 - 1e-9)
       ) {
         // Settle back down onto the new step surface
-        const downRes = sweepSingleAxis(
-          volume,
-          stepResX.pos,
-          liftedY,
-          stepResZ.pos,
-          hx,
-          hy,
-          hz,
-          1,
-          -(liftedY - cy),
-        );
-        const climbed = downRes.pos - cy;
+        sweepSingleAxis(volume, stepXPos, liftedY, stepZPos, hx, hy, hz, 1, -(liftedY - cy));
+        const downPos = sweepOutPos;
+        const climbed = downPos - cy;
         if (climbed >= -1e-3 && climbed <= maxStep + 1e-3) {
-          finalX = stepResX.pos;
-          finalY = downRes.pos;
-          finalZ = stepResZ.pos;
-          blockedX = stepResX.blocked;
-          blockedZ = stepResZ.blocked;
+          finalX = stepXPos;
+          finalY = downPos;
+          finalZ = stepZPos;
+          blockedX = stepXBlocked;
+          blockedZ = stepZBlocked;
           steppedHeightMeters = Math.max(0, climbed);
         }
       }
@@ -235,20 +283,10 @@ export function moveSweptAABB(
         );
 
   if (!grounded && startedGrounded && outVy <= 0 && maxStep > 0 && steppedHeightMeters === 0) {
-    const stepDownRes = sweepSingleAxis(
-      volume,
-      finalX,
-      finalY,
-      finalZ,
-      hx,
-      hy,
-      hz,
-      1,
-      -(maxStep + 0.005),
-    );
-    const drop = finalY - stepDownRes.pos;
-    if (stepDownRes.blocked && drop > 0 && drop <= maxStep + 1e-3) {
-      finalY = stepDownRes.pos;
+    sweepSingleAxis(volume, finalX, finalY, finalZ, hx, hy, hz, 1, -(maxStep + 0.005));
+    const drop = finalY - sweepOutPos;
+    if (sweepOutBlocked && drop > 0 && drop <= maxStep + 1e-3) {
+      finalY = sweepOutPos;
       outVy = 0;
       grounded = true;
       steppedHeightMeters = -drop;

@@ -1,5 +1,4 @@
 import {
-  AIR_MATERIAL_ID,
   BRICK_SIZE,
   BRICK_VOXEL_COUNT,
   CELL_EMPTY,
@@ -57,18 +56,13 @@ export function rayReachesAabb(
 ): boolean {
   let tMin = 0;
   let tMax = maxDist;
-  const o = [ox, oy, oz];
-  const d = [dx, dy, dz];
-  for (let axis = 0; axis < 3; axis++) {
-    const lo = aabb[axis];
-    const hi = aabb[axis + 3];
-    if (Math.abs(d[axis]) < 1e-12) {
-      if (o[axis] < lo || o[axis] > hi) return false;
-      continue;
-    }
-    const invD = 1 / d[axis];
-    let t1 = (lo - o[axis]) * invD;
-    let t2 = (hi - o[axis]) * invD;
+
+  if (Math.abs(dx) < 1e-12) {
+    if (ox < aabb[0] || ox > aabb[3]) return false;
+  } else {
+    const invD = 1 / dx;
+    let t1 = (aabb[0] - ox) * invD;
+    let t2 = (aabb[3] - ox) * invD;
     if (t1 > t2) {
       const tmp = t1;
       t1 = t2;
@@ -78,15 +72,44 @@ export function rayReachesAabb(
     if (t2 < tMax) tMax = t2;
     if (tMin > tMax) return false;
   }
+
+  if (Math.abs(dy) < 1e-12) {
+    if (oy < aabb[1] || oy > aabb[4]) return false;
+  } else {
+    const invD = 1 / dy;
+    let t1 = (aabb[1] - oy) * invD;
+    let t2 = (aabb[4] - oy) * invD;
+    if (t1 > t2) {
+      const tmp = t1;
+      t1 = t2;
+      t2 = tmp;
+    }
+    if (t1 > tMin) tMin = t1;
+    if (t2 < tMax) tMax = t2;
+    if (tMin > tMax) return false;
+  }
+
+  if (Math.abs(dz) < 1e-12) {
+    if (oz < aabb[2] || oz > aabb[5]) return false;
+  } else {
+    const invD = 1 / dz;
+    let t1 = (aabb[2] - oz) * invD;
+    let t2 = (aabb[5] - oz) * invD;
+    if (t1 > t2) {
+      const tmp = t1;
+      t1 = t2;
+      t2 = tmp;
+    }
+    if (t1 > tMin) tMin = t1;
+    if (t2 < tMax) tMax = t2;
+    if (tMin > tMax) return false;
+  }
+
   return true;
 }
 
 /**
  * Traces light from a point along a unit direction across the static world and the given dynamic bodies.
- * Unlike a physics ray, see-through voxels do not stop it: they tint it by the chord travelled through them.
- * The ray only asks whether anything opaque is in the way, so the order bodies are visited in does not matter.
- *
- * `transmissionLut` is `MaterialRegistry.getTransmissionLut()` of the registry all the volumes use.
  */
 export function traceLightVisibility(
   staticVolume: VoxelVolume,
@@ -163,35 +186,50 @@ export function bodyLocalToWorld(
   return [body.position[0] + rx, body.position[1] + ry, body.position[2] + rz];
 }
 
+/**
+ * Exact world AABB of a rotated `[0..sx] x [0..sy] x [0..sz]` OBB via 3x3 rotation matrix abs-extents
+ * (zero intermediate array allocations; replaces 8 corner quaternion transforms).
+ */
 export function computeBodyWorldAabb(
   body: DynamicVoxelBody,
 ): [number, number, number, number, number, number] {
-  const sx = body.volume.sizeX * VOXEL_SIZE_METERS;
-  const sy = body.volume.sizeY * VOXEL_SIZE_METERS;
-  const sz = body.volume.sizeZ * VOXEL_SIZE_METERS;
+  const hx = body.volume.sizeX * (VOXEL_SIZE_METERS * 0.5);
+  const hy = body.volume.sizeY * (VOXEL_SIZE_METERS * 0.5);
+  const hz = body.volume.sizeZ * (VOXEL_SIZE_METERS * 0.5);
 
-  let minX = Number.POSITIVE_INFINITY;
-  let minY = Number.POSITIVE_INFINITY;
-  let minZ = Number.POSITIVE_INFINITY;
-  let maxX = Number.NEGATIVE_INFINITY;
-  let maxY = Number.NEGATIVE_INFINITY;
-  let maxZ = Number.NEGATIVE_INFINITY;
+  const [qx, qy, qz, qw] = body.rotation;
+  const x2 = qx + qx;
+  const y2 = qy + qy;
+  const z2 = qz + qz;
+  const xx = qx * x2;
+  const xy = qx * y2;
+  const xz = qx * z2;
+  const yy = qy * y2;
+  const yz = qy * z2;
+  const zz = qz * z2;
+  const wx = qw * x2;
+  const wy = qw * y2;
+  const wz = qw * z2;
 
-  for (let cz = 0; cz <= 1; cz++) {
-    for (let cy = 0; cy <= 1; cy++) {
-      for (let cx = 0; cx <= 1; cx++) {
-        const [wx, wy, wz] = bodyLocalToWorld(cx * sx, cy * sy, cz * sz, body);
-        if (wx < minX) minX = wx;
-        if (wy < minY) minY = wy;
-        if (wz < minZ) minZ = wz;
-        if (wx > maxX) maxX = wx;
-        if (wy > maxY) maxY = wy;
-        if (wz > maxZ) maxZ = wz;
-      }
-    }
-  }
+  const r00 = 1 - (yy + zz);
+  const r01 = xy - wz;
+  const r02 = xz + wy;
+  const r10 = xy + wz;
+  const r11 = 1 - (xx + zz);
+  const r12 = yz - wx;
+  const r20 = xz - wy;
+  const r21 = yz + wx;
+  const r22 = 1 - (xx + yy);
 
-  return [minX, minY, minZ, maxX, maxY, maxZ];
+  const cx = body.position[0] + r00 * hx + r01 * hy + r02 * hz;
+  const cy = body.position[1] + r10 * hx + r11 * hy + r12 * hz;
+  const cz = body.position[2] + r20 * hx + r21 * hy + r22 * hz;
+
+  const ex = Math.abs(r00) * hx + Math.abs(r01) * hy + Math.abs(r02) * hz;
+  const ey = Math.abs(r10) * hx + Math.abs(r11) * hy + Math.abs(r12) * hz;
+  const ez = Math.abs(r20) * hx + Math.abs(r21) * hy + Math.abs(r22) * hz;
+
+  return [cx - ex, cy - ey, cz - ez, cx + ex, cy + ey, cz + ez];
 }
 
 export function computeDominantAlbedo(
@@ -208,16 +246,7 @@ export function computeDominantAlbedo(
   const bricksY = volume.bricksY;
   const bricksZ = volume.bricksZ;
 
-  // Albedo per material id (4 floats: r, g, b, 1 when it counts), so the sampling loop reads an array.
-  // Air is left out, which makes the loop skip empty voxels along with unknown ids.
-  const albedoLut = new Float32Array((registry.getMaxId() + 1) * 4);
-  for (const def of registry.getAll()) {
-    if (def.id === AIR_MATERIAL_ID) continue;
-    albedoLut[def.id * 4] = def.albedo[0];
-    albedoLut[def.id * 4 + 1] = def.albedo[1];
-    albedoLut[def.id * 4 + 2] = def.albedo[2];
-    albedoLut[def.id * 4 + 3] = 1;
-  }
+  const albedoLut = registry.getCpuTables().albedo4;
   const lutLength = albedoLut.length;
 
   for (let bz = 0; bz < bricksZ; bz++) {
@@ -228,13 +257,23 @@ export function computeDominantAlbedo(
         if (entry === CELL_EMPTY) continue;
         const kind = decodeCellKind(entry);
         if (kind === CELL_SOLID) {
-          const at = decodeCellValue(entry) * 4;
-          if (at < lutLength && albedoLut[at + 3] > 0) {
-            // Equivalent to 4x4x4 = 64 stride-2 samples inside an 8x8x8 solid brick
-            r += albedoLut[at] * 64;
-            g += albedoLut[at + 1] * 64;
-            b += albedoLut[at + 2] * 64;
-            count += 64;
+          const id = decodeCellValue(entry);
+          const at = id * 4;
+          if (at < lutLength) {
+            if (albedoLut[at + 3] > 0) {
+              r += albedoLut[at] * 64;
+              g += albedoLut[at + 1] * 64;
+              b += albedoLut[at + 2] * 64;
+              count += 64;
+            }
+          } else {
+            const def = registry.get(id);
+            if (def) {
+              r += def.albedo[0] * 64;
+              g += def.albedo[1] * 64;
+              b += def.albedo[2] * 64;
+              count += 64;
+            }
           }
         } else {
           const base = decodeCellValue(entry) * BRICK_VOXEL_COUNT;
@@ -243,12 +282,23 @@ export function computeDominantAlbedo(
             for (let ly = 0; ly < BRICK_SIZE; ly += 2) {
               const yzShift = zShift | (ly << 3);
               for (let lx = 0; lx < BRICK_SIZE; lx += 2) {
-                const at = pool16[base + (yzShift | lx)] * 4;
-                if (at < lutLength && albedoLut[at + 3] > 0) {
-                  r += albedoLut[at];
-                  g += albedoLut[at + 1];
-                  b += albedoLut[at + 2];
-                  count++;
+                const id = pool16[base + (yzShift | lx)];
+                const at = id * 4;
+                if (at < lutLength) {
+                  if (albedoLut[at + 3] > 0) {
+                    r += albedoLut[at];
+                    g += albedoLut[at + 1];
+                    b += albedoLut[at + 2];
+                    count++;
+                  }
+                } else {
+                  const def = registry.get(id);
+                  if (def) {
+                    r += def.albedo[0];
+                    g += def.albedo[1];
+                    b += def.albedo[2];
+                    count++;
+                  }
                 }
               }
             }

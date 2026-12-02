@@ -175,41 +175,234 @@ export function extractPaddedChunkVoxels(
   return hasInteriorSolid ? out : null;
 }
 
-function computeCornerAO(side1: number, side2: number, corner: number): number {
-  if (side1 && side2) return 0;
-  return 3 - (side1 + side2 + corner);
+// Reusable module-level synchronous scratch buffers (avoids dynamic JS array boxing & per-chunk allocations)
+let maskScratch = new Int32Array(1024);
+let transFlagsScratch = new Uint8Array(256);
+let cachedUvLutRef: Float32Array | null = null;
+
+let quadCap = 1024;
+let posScratch = new Float32Array(quadCap * 12);
+let normScratch = new Float32Array(quadCap * 12);
+let uvScratch = new Float32Array(quadCap * 8);
+let matScratch = new Float32Array(quadCap * 12);
+let idxScratch = new Uint32Array(quadCap * 6);
+
+function growQuadScratch(): void {
+  quadCap *= 2;
+  const growF32 = (old: Float32Array, len: number) => {
+    const next = new Float32Array(len);
+    next.set(old);
+    return next;
+  };
+  posScratch = growF32(posScratch, quadCap * 12);
+  normScratch = growF32(normScratch, quadCap * 12);
+  uvScratch = growF32(uvScratch, quadCap * 8);
+  matScratch = growF32(matScratch, quadCap * 12);
+  const nextIdx = new Uint32Array(quadCap * 6);
+  nextIdx.set(idxScratch);
+  idxScratch = nextIdx;
 }
+
+function getTransmissiveFlags(materialUvLut: Float32Array): Uint8Array {
+  if (cachedUvLutRef === materialUvLut) return transFlagsScratch;
+  const slotCount = Math.floor(materialUvLut.length / MATERIAL_UV_LUT_STRIDE);
+  if (transFlagsScratch.length < slotCount) {
+    transFlagsScratch = new Uint8Array(slotCount);
+  } else {
+    transFlagsScratch.fill(0, 0, slotCount);
+  }
+  for (let id = 1; id < slotCount; id++) {
+    transFlagsScratch[id] = materialUvLut[id * MATERIAL_UV_LUT_STRIDE + 2] > 0 ? 1 : 0;
+  }
+  cachedUvLutRef = materialUvLut;
+  return transFlagsScratch;
+}
+
+const EMPTY_SURFACE: ChunkSurfaceBuffers = {
+  positions: new Float32Array(0),
+  normals: new Float32Array(0),
+  uvs: new Float32Array(0),
+  materialData: new Float32Array(0),
+  indices: new Uint32Array(0),
+  quadCount: 0,
+};
 
 /**
  * Pure headless Greedy Mesher operating on a padded (chunkSize + 2)^3 buffer.
  * Merges coplanar adjacent faces with identical materialId and AO signature,
  * and computes seamless volume-local world-meter UVs for DataArrayTexture tiling.
  *
- * See-through voxels are meshed as a second surface: an opaque voxel shows its face through a see-through
- * neighbor, a see-through voxel only shows a face toward air, and see-through voxels cast no ambient occlusion.
+ * Uses linear pointer strides, per-axis 32-bit slice occupancy bitmasks, and flat TypedArray output scratch
+ * buffers with zero closures or per-voxel array allocations.
  */
 export function greedyMeshPaddedChunk(input: PaddedChunkInput): ChunkMeshBuffers {
-  const { paddedVoxels, materialUvLut } = input;
-  let hasTransmissive = false;
-  for (let i = 0; i < paddedVoxels.length; i++) {
-    const lutIdx = paddedVoxels[i] * MATERIAL_UV_LUT_STRIDE + 2;
-    if (lutIdx < materialUvLut.length && materialUvLut[lutIdx] > 0) {
-      hasTransmissive = true;
-      break;
+  const { paddedVoxels, chunkSize: cs, materialUvLut } = input;
+  const pad = cs + 2;
+  const pad2 = pad * pad;
+  const baseOrigin = pad2 + pad + 1;
+
+  const isTrans = getTransmissiveFlags(materialUvLut);
+  const transLen = Math.floor(materialUvLut.length / MATERIAL_UV_LUT_STRIDE);
+
+  let opaqueMask0 = 0;
+  let opaqueMask1 = 0;
+  let opaqueMask2 = 0;
+  let glassMask0 = 0;
+  let glassMask1 = 0;
+  let glassMask2 = 0;
+  let haloHasGlass = false;
+
+  if (cs <= 32) {
+    for (let z = 0; z < cs; z++) {
+      const zBit = 1 << z;
+      const zBase = baseOrigin + z * pad2;
+      let zOpaque = 0;
+      let zGlass = 0;
+      for (let y = 0; y < cs; y++) {
+        const yBit = 1 << y;
+        const rowBase = zBase + y * pad;
+        let yOpaque = 0;
+        let yGlass = 0;
+        for (let x = 0; x < cs; x++) {
+          const mat = paddedVoxels[rowBase + x];
+          if (mat === AIR_MATERIAL_ID) continue;
+          const xBit = 1 << x;
+          if (mat < transLen && isTrans[mat] !== 0) {
+            glassMask0 |= xBit;
+            yGlass = 1;
+          } else {
+            opaqueMask0 |= xBit;
+            yOpaque = 1;
+          }
+        }
+        if (yOpaque !== 0) {
+          opaqueMask1 |= yBit;
+          zOpaque = 1;
+        }
+        if (yGlass !== 0) {
+          glassMask1 |= yBit;
+          zGlass = 1;
+        }
+      }
+      if (zOpaque !== 0) opaqueMask2 |= zBit;
+      if (zGlass !== 0) glassMask2 |= zBit;
+    }
+
+    // Check all 6 outer 1-voxel boundary planes (including edges & corners for diagonal Vertex AO!)
+    // only when interior has no glass, so opaque faces bordering or diagonally touching an adjacent
+    // chunk's glass still mesh and shade identically across chunk seams.
+    if (glassMask2 === 0 && opaqueMask2 !== 0) {
+      const last = cs + 1;
+      const zFaces = [0, last * pad2];
+      checkHalo: for (let f = 0; f < 2; f++) {
+        const fBase = zFaces[f];
+        for (let py = 0; py <= last; py++) {
+          const rBase = fBase + py * pad;
+          for (let px = 0; px <= last; px++) {
+            const m = paddedVoxels[rBase + px];
+            if (m !== 0 && m < transLen && isTrans[m] !== 0) {
+              haloHasGlass = true;
+              break checkHalo;
+            }
+          }
+        }
+      }
+      if (!haloHasGlass) {
+        checkHaloXY: for (let pz = 1; pz <= cs; pz++) {
+          const zB = pz * pad2;
+          // y = -1 and y = cs rows (including x = -1 and x = cs edge columns)
+          const r0 = zB;
+          const r1 = zB + last * pad;
+          for (let px = 0; px <= last; px++) {
+            const m0 = paddedVoxels[r0 + px];
+            const m1 = paddedVoxels[r1 + px];
+            if (
+              (m0 !== 0 && m0 < transLen && isTrans[m0] !== 0) ||
+              (m1 !== 0 && m1 < transLen && isTrans[m1] !== 0)
+            ) {
+              haloHasGlass = true;
+              break checkHaloXY;
+            }
+          }
+          // x = -1 and x = cs interior columns
+          for (let py = 1; py <= cs; py++) {
+            const rB = zB + py * pad;
+            const m0 = paddedVoxels[rB];
+            const m1 = paddedVoxels[rB + last];
+            if (
+              (m0 !== 0 && m0 < transLen && isTrans[m0] !== 0) ||
+              (m1 !== 0 && m1 < transLen && isTrans[m1] !== 0)
+            ) {
+              haloHasGlass = true;
+              break checkHaloXY;
+            }
+          }
+        }
+      }
+    }
+  } else {
+    opaqueMask0 = -1;
+    opaqueMask1 = -1;
+    opaqueMask2 = -1;
+    for (let i = 0; i < paddedVoxels.length; i++) {
+      const m = paddedVoxels[i];
+      if (m !== 0 && m < transLen && isTrans[m] !== 0) {
+        glassMask0 = -1;
+        glassMask1 = -1;
+        glassMask2 = -1;
+        break;
+      }
     }
   }
 
-  const opaque = greedyMeshSurface(input, false, hasTransmissive);
-  if (!hasTransmissive) return { ...opaque, transmissive: null };
-  const transmissive = greedyMeshSurface(input, true, true);
+  const anyGlassInPadded = glassMask2 !== 0 || haloHasGlass;
+  const opaque =
+    opaqueMask2 === 0
+      ? {
+          positions: EMPTY_SURFACE.positions.slice(),
+          normals: EMPTY_SURFACE.normals.slice(),
+          uvs: EMPTY_SURFACE.uvs.slice(),
+          materialData: EMPTY_SURFACE.materialData.slice(),
+          indices: EMPTY_SURFACE.indices.slice(),
+          quadCount: 0,
+        }
+      : greedyMeshSurfaceFast(
+          input,
+          false,
+          anyGlassInPadded,
+          isTrans,
+          transLen,
+          opaqueMask0,
+          opaqueMask1,
+          opaqueMask2,
+        );
+
+  if (glassMask2 === 0) {
+    return { ...opaque, transmissive: null };
+  }
+
+  const transmissive = greedyMeshSurfaceFast(
+    input,
+    true,
+    true,
+    isTrans,
+    transLen,
+    glassMask0,
+    glassMask1,
+    glassMask2,
+  );
   return { ...opaque, transmissive: transmissive.quadCount > 0 ? transmissive : null };
 }
 
-/** Meshes either the opaque surface or the see-through one (`transmissivePass`) of a padded chunk. */
-function greedyMeshSurface(
+function greedyMeshSurfaceFast(
   input: PaddedChunkInput,
   transmissivePass: boolean,
-  hasTransmissive: boolean,
+  anyGlassInPadded: boolean,
+  isTrans: Uint8Array,
+  transLen: number,
+  sliceMask0: number,
+  sliceMask1: number,
+  sliceMask2: number,
 ): ChunkSurfaceBuffers {
   const {
     paddedVoxels,
@@ -222,114 +415,165 @@ function greedyMeshSurface(
     uvOriginVoxelZ,
     materialUvLut,
   } = input;
-  // Glass shows no contact shadows of its own
   const enableVertexAO = input.enableVertexAO && !transmissivePass;
-
-  const isSeeThrough = (mat: number): boolean => {
-    if (!hasTransmissive) return false;
-    const lutIdx = mat * MATERIAL_UV_LUT_STRIDE + 2;
-    return lutIdx < materialUvLut.length && materialUvLut[lutIdx] > 0;
-  };
 
   const pad = cs + 2;
   const pad2 = pad * pad;
+  const baseOrigin = pad2 + pad + 1;
+  const maskLen = cs * cs;
+  if (maskScratch.length < maskLen) {
+    maskScratch = new Int32Array(maskLen);
+  }
+  const mask = maskScratch;
 
-  const samplePadded = (x: number, y: number, z: number): number => {
-    return paddedVoxels[(z + 1) * pad2 + (y + 1) * pad + (x + 1)];
-  };
+  const uvLutLen = materialUvLut.length;
+  const uvBaseX = originVoxelX + uvOriginVoxelX;
+  const uvBaseY = originVoxelY + uvOriginVoxelY;
+  const uvBaseZ = originVoxelZ + uvOriginVoxelZ;
 
-  const mask = new Int32Array(cs * cs);
-
-  const posArr: number[] = [];
-  const normArr: number[] = [];
-  const uvArr: number[] = [];
-  const matArr: number[] = [];
-  const idxArr: number[] = [];
   let quadCount = 0;
 
-  const originVoxels = [originVoxelX, originVoxelY, originVoxelZ];
-  const uvBaseVoxels = [
-    originVoxelX + uvOriginVoxelX,
-    originVoxelY + uvOriginVoxelY,
-    originVoxelZ + uvOriginVoxelZ,
-  ];
-
-  const coord = [0, 0, 0];
-  const du = [0, 0, 0];
-  const dv = [0, 0, 0];
-
-  // Sweep 3 axes (axis = 0 -> X, 1 -> Y, 2 -> Z), both +1 and -1 face directions
   for (let axis = 0; axis < 3; axis++) {
-    const uAxis = (axis + 1) % 3;
-    const vAxis = (axis + 2) % 3;
+    const sliceMask = axis === 0 ? sliceMask0 : axis === 1 ? sliceMask1 : sliceMask2;
+    if (sliceMask === 0) continue;
+
+    const dStride = axis === 0 ? 1 : axis === 1 ? pad : pad2;
+    const uStride = axis === 0 ? pad : axis === 1 ? pad2 : 1;
+    const vStride = axis === 0 ? pad2 : axis === 1 ? 1 : pad;
+
+    // Precompute AO neighbor offsets on the coplanar air slice
+    const offUm = -uStride;
+    const offUp = uStride;
+    const offVm = -vStride;
+    const offVp = vStride;
+    const offUmVm = -uStride - vStride;
+    const offUpVm = uStride - vStride;
+    const offUpVp = uStride + vStride;
+    const offUmVp = -uStride + vStride;
 
     for (let dirSign = -1; dirSign <= 1; dirSign += 2) {
       const normalX = axis === 0 ? dirSign : 0;
       const normalY = axis === 1 ? dirSign : 0;
       const normalZ = axis === 2 ? dirSign : 0;
+      const dirOffset = dirSign * dStride;
+      const faceShift = dirSign > 0 ? 1 : 0;
 
       for (let d = 0; d < cs; d++) {
+        if (cs <= 32 && (sliceMask & (1 << d)) === 0) continue;
+
+        const sliceBase = baseOrigin + d * dStride;
         let maskEmpty = true;
         let n = 0;
 
-        for (let v = 0; v < cs; v++) {
-          for (let u = 0; u < cs; u++) {
-            coord[axis] = d;
-            coord[uAxis] = u;
-            coord[vAxis] = v;
+        if (!anyGlassInPadded) {
+          // Fast path (99% of chunks): zero glass anywhere in padded chunk, so `mat !== 0` is strictly opaque!
+          for (let v = 0; v < cs; v++) {
+            let pIdx = sliceBase + v * vStride;
+            for (let u = 0; u < cs; u++, pIdx += uStride, n++) {
+              const mat = paddedVoxels[pIdx];
+              const nIdx = pIdx + dirOffset;
+              if (mat === AIR_MATERIAL_ID || paddedVoxels[nIdx] !== AIR_MATERIAL_ID) {
+                mask[n] = 0;
+                continue;
+              }
 
-            const mat = samplePadded(coord[0], coord[1], coord[2]);
-            if (mat === AIR_MATERIAL_ID || isSeeThrough(mat) !== transmissivePass) {
-              mask[n++] = 0;
-              continue;
+              let aoPacked = 0xff;
+              if (enableVertexAO) {
+                const um = paddedVoxels[nIdx + offUm] !== AIR_MATERIAL_ID ? 1 : 0;
+                const up = paddedVoxels[nIdx + offUp] !== AIR_MATERIAL_ID ? 1 : 0;
+                const vm = paddedVoxels[nIdx + offVm] !== AIR_MATERIAL_ID ? 1 : 0;
+                const vp = paddedVoxels[nIdx + offVp] !== AIR_MATERIAL_ID ? 1 : 0;
+                const umvm = paddedVoxels[nIdx + offUmVm] !== AIR_MATERIAL_ID ? 1 : 0;
+                const upvm = paddedVoxels[nIdx + offUpVm] !== AIR_MATERIAL_ID ? 1 : 0;
+                const upvp = paddedVoxels[nIdx + offUpVp] !== AIR_MATERIAL_ID ? 1 : 0;
+                const umvp = paddedVoxels[nIdx + offUmVp] !== AIR_MATERIAL_ID ? 1 : 0;
+
+                const ao00 = um & vm ? 0 : 3 - (um + vm + umvm);
+                const ao10 = up & vm ? 0 : 3 - (up + vm + upvm);
+                const ao11 = up & vp ? 0 : 3 - (up + vp + upvp);
+                const ao01 = um & vp ? 0 : 3 - (um + vp + umvp);
+                aoPacked = ao00 | (ao10 << 2) | (ao11 << 4) | (ao01 << 6);
+              }
+
+              mask[n] = (mat & 0xffff) | (aoPacked << 16);
+              maskEmpty = false;
             }
+          }
+        } else if (!transmissivePass) {
+          // Opaque pass in a chunk touching glass
+          for (let v = 0; v < cs; v++) {
+            let pIdx = sliceBase + v * vStride;
+            for (let u = 0; u < cs; u++, pIdx += uStride, n++) {
+              const mat = paddedVoxels[pIdx];
+              if (mat === AIR_MATERIAL_ID || (mat < transLen && isTrans[mat] !== 0)) {
+                mask[n] = 0;
+                continue;
+              }
+              const nIdx = pIdx + dirOffset;
+              const neighbor = paddedVoxels[nIdx];
+              if (
+                neighbor !== AIR_MATERIAL_ID &&
+                !(neighbor < transLen && isTrans[neighbor] !== 0)
+              ) {
+                mask[n] = 0;
+                continue;
+              }
 
-            coord[axis] = d + dirSign;
-            const neighbor = samplePadded(coord[0], coord[1], coord[2]);
-            const faceHidden = transmissivePass
-              ? neighbor !== AIR_MATERIAL_ID
-              : neighbor !== AIR_MATERIAL_ID && !isSeeThrough(neighbor);
-            if (faceHidden) {
-              mask[n++] = 0;
-              continue;
+              let aoPacked = 0xff;
+              if (enableVertexAO) {
+                const mUm = paddedVoxels[nIdx + offUm];
+                const mUp = paddedVoxels[nIdx + offUp];
+                const mVm = paddedVoxels[nIdx + offVm];
+                const mVp = paddedVoxels[nIdx + offVp];
+                const mUmVm = paddedVoxels[nIdx + offUmVm];
+                const mUpVm = paddedVoxels[nIdx + offUpVm];
+                const mUpVp = paddedVoxels[nIdx + offUpVp];
+                const mUmVp = paddedVoxels[nIdx + offUmVp];
+
+                const um = mUm !== 0 && !(mUm < transLen && isTrans[mUm] !== 0) ? 1 : 0;
+                const up = mUp !== 0 && !(mUp < transLen && isTrans[mUp] !== 0) ? 1 : 0;
+                const vm = mVm !== 0 && !(mVm < transLen && isTrans[mVm] !== 0) ? 1 : 0;
+                const vp = mVp !== 0 && !(mVp < transLen && isTrans[mVp] !== 0) ? 1 : 0;
+                const umvm = mUmVm !== 0 && !(mUmVm < transLen && isTrans[mUmVm] !== 0) ? 1 : 0;
+                const upvm = mUpVm !== 0 && !(mUpVm < transLen && isTrans[mUpVm] !== 0) ? 1 : 0;
+                const upvp = mUpVp !== 0 && !(mUpVp < transLen && isTrans[mUpVp] !== 0) ? 1 : 0;
+                const umvp = mUmVp !== 0 && !(mUmVp < transLen && isTrans[mUmVp] !== 0) ? 1 : 0;
+
+                const ao00 = um & vm ? 0 : 3 - (um + vm + umvm);
+                const ao10 = up & vm ? 0 : 3 - (up + vm + upvm);
+                const ao11 = up & vp ? 0 : 3 - (up + vp + upvp);
+                const ao01 = um & vp ? 0 : 3 - (um + vp + umvp);
+                aoPacked = ao00 | (ao10 << 2) | (ao11 << 4) | (ao01 << 6);
+              }
+
+              mask[n] = (mat & 0xffff) | (aoPacked << 16);
+              maskEmpty = false;
             }
-
-            let aoPacked = 0xff; // All 4 corners = 3 (1.0 brightness) -> 0b11_11_11_11
-            if (enableVertexAO) {
-              // Sample 8 coplanar air-layer neighbors around (u, v) at d + dirSign
-              const nLayer = d + dirSign;
-              const sampleOcc = (duOff: number, dvOff: number): number => {
-                coord[axis] = nLayer;
-                coord[uAxis] = u + duOff;
-                coord[vAxis] = v + dvOff;
-                const occluder = samplePadded(coord[0], coord[1], coord[2]);
-                return occluder !== AIR_MATERIAL_ID && !isSeeThrough(occluder) ? 1 : 0;
-              };
-
-              const um = sampleOcc(-1, 0);
-              const up = sampleOcc(1, 0);
-              const vm = sampleOcc(0, -1);
-              const vp = sampleOcc(0, 1);
-              const umvm = sampleOcc(-1, -1);
-              const upvm = sampleOcc(1, -1);
-              const upvp = sampleOcc(1, 1);
-              const umvp = sampleOcc(-1, 1);
-
-              // Corners: c00=(0,0), c10=(1,0), c11=(1,1), c01=(0,1)
-              const ao00 = computeCornerAO(um, vm, umvm);
-              const ao10 = computeCornerAO(up, vm, upvm);
-              const ao11 = computeCornerAO(up, vp, upvp);
-              const ao01 = computeCornerAO(um, vp, umvp);
-              aoPacked = ao00 | (ao10 << 2) | (ao11 << 4) | (ao01 << 6);
+          }
+        } else {
+          // Transmissive (glass) pass: only faces bordering air, no vertex AO
+          for (let v = 0; v < cs; v++) {
+            let pIdx = sliceBase + v * vStride;
+            for (let u = 0; u < cs; u++, pIdx += uStride, n++) {
+              const mat = paddedVoxels[pIdx];
+              if (
+                mat === AIR_MATERIAL_ID ||
+                mat >= transLen ||
+                isTrans[mat] === 0 ||
+                paddedVoxels[pIdx + dirOffset] !== AIR_MATERIAL_ID
+              ) {
+                mask[n] = 0;
+                continue;
+              }
+              mask[n] = (mat & 0xffff) | (0xff << 16);
+              maskEmpty = false;
             }
-
-            // Pack 16-bit materialId (1..65535) + 8-bit AO signature into non-zero int32
-            mask[n++] = (mat & 0xffff) | (aoPacked << 16);
-            maskEmpty = false;
           }
         }
 
         if (maskEmpty) continue;
+
+        const dPlane = d + faceShift;
 
         // Greedy 2D rectangle merge over cs x cs mask
         n = 0;
@@ -358,15 +602,15 @@ function greedyMeshSurface(
               height++;
             }
 
-            // Zero consumed rectangle
             for (let hj = 0; hj < height; hj++) {
               const rowStart = n + hj * cs;
-              for (let wk = 0; wk < width; wk++) {
-                mask[rowStart + wk] = 0;
-              }
+              mask.fill(0, rowStart, rowStart + width);
             }
 
-            // Emit merged quad
+            if (quadCount === quadCap) {
+              growQuadScratch();
+            }
+
             const matId = cell & 0xffff;
             const aoPacked = (cell >>> 16) & 0xff;
             const ao00 = (aoPacked & 3) * 0.22 + 0.34;
@@ -375,157 +619,152 @@ function greedyMeshSurface(
             const ao01 = ((aoPacked >>> 6) & 3) * 0.22 + 0.34;
 
             const lutIdx = matId * MATERIAL_UV_LUT_STRIDE;
-            const texLayer = lutIdx < materialUvLut.length ? materialUvLut[lutIdx] : 0;
-            const uvScale = lutIdx + 1 < materialUvLut.length ? materialUvLut[lutIdx + 1] : 1.0;
+            const texLayer = lutIdx < uvLutLen ? materialUvLut[lutIdx] : 0;
+            const uvScale = lutIdx + 1 < uvLutLen ? materialUvLut[lutIdx + 1] : 1.0;
             const metersPerVoxelUv = VOXEL_SIZE_METERS / uvScale;
 
-            coord[axis] = d + (dirSign > 0 ? 1 : 0);
-            coord[uAxis] = i;
-            coord[vAxis] = j;
+            let c0: number;
+            let c1: number;
+            let c2: number;
+            let du0 = 0;
+            let du1 = 0;
+            let du2 = 0;
+            let dv0 = 0;
+            let dv1 = 0;
+            let dv2 = 0;
+            let uvOriginU: number;
+            let uvOriginV: number;
+            let swapUv: boolean;
 
-            du[0] = 0;
-            du[1] = 0;
-            du[2] = 0;
-            dv[0] = 0;
-            dv[1] = 0;
-            dv[2] = 0;
-            du[uAxis] = width;
-            dv[vAxis] = height;
-
-            const ix0 = originVoxels[0] + coord[0];
-            const iy0 = originVoxels[1] + coord[1];
-            const iz0 = originVoxels[2] + coord[2];
-
-            const v0x = ix0 * VOXEL_SIZE_METERS;
-            const v0y = iy0 * VOXEL_SIZE_METERS;
-            const v0z = iz0 * VOXEL_SIZE_METERS;
-
-            const v1x = (ix0 + du[0]) * VOXEL_SIZE_METERS;
-            const v1y = (iy0 + du[1]) * VOXEL_SIZE_METERS;
-            const v1z = (iz0 + du[2]) * VOXEL_SIZE_METERS;
-
-            const v2x = (ix0 + du[0] + dv[0]) * VOXEL_SIZE_METERS;
-            const v2y = (iy0 + du[1] + dv[1]) * VOXEL_SIZE_METERS;
-            const v2z = (iz0 + du[2] + dv[2]) * VOXEL_SIZE_METERS;
-
-            const v3x = (ix0 + dv[0]) * VOXEL_SIZE_METERS;
-            const v3y = (iy0 + dv[1]) * VOXEL_SIZE_METERS;
-            const v3z = (iz0 + dv[2]) * VOXEL_SIZE_METERS;
-
-            const vertBase = posArr.length / 3;
-
-            // Compute consistent planar world-meter UVs so textures never stretch or mirror awkwardly
-            // For Y faces (axis=1): U along X, V along Z. For X/Z walls: U horizontal, V vertical (+Y up).
-            let uAxisUv = uAxis;
-            let vAxisUv = vAxis;
-            let swapUv = false;
             if (axis === 0) {
-              // uAxis=Y, vAxis=Z -> put Z horizontal (U), Y vertical (V)
-              uAxisUv = vAxis;
-              vAxisUv = uAxis;
+              c0 = dPlane;
+              c1 = i;
+              c2 = j;
+              du1 = width;
+              dv2 = height;
+              uvOriginU = (uvBaseZ + c2) * metersPerVoxelUv;
+              uvOriginV = (uvBaseY + c1) * metersPerVoxelUv;
               swapUv = true;
             } else if (axis === 1) {
-              // uAxis=Z, vAxis=X -> put X as U, Z as V
-              uAxisUv = vAxis;
-              vAxisUv = uAxis;
+              c0 = j;
+              c1 = dPlane;
+              c2 = i;
+              du2 = width;
+              dv0 = height;
+              uvOriginU = (uvBaseX + c0) * metersPerVoxelUv;
+              uvOriginV = (uvBaseZ + c2) * metersPerVoxelUv;
               swapUv = true;
+            } else {
+              c0 = i;
+              c1 = j;
+              c2 = dPlane;
+              du0 = width;
+              dv1 = height;
+              uvOriginU = (uvBaseX + c0) * metersPerVoxelUv;
+              uvOriginV = (uvBaseY + c1) * metersPerVoxelUv;
+              swapUv = false;
             }
-            // axis === 2: uAxis=X (horizontal U), vAxis=Y (vertical V) -> swapUv = false
 
-            const uvOriginU = (uvBaseVoxels[uAxisUv] + coord[uAxisUv]) * metersPerVoxelUv;
-            const uvOriginV = (uvBaseVoxels[vAxisUv] + coord[vAxisUv]) * metersPerVoxelUv;
+            const ix0 = originVoxelX + c0;
+            const iy0 = originVoxelY + c1;
+            const iz0 = originVoxelZ + c2;
+
+            const pOff = quadCount * 12;
+            posScratch[pOff] = ix0 * VOXEL_SIZE_METERS;
+            posScratch[pOff + 1] = iy0 * VOXEL_SIZE_METERS;
+            posScratch[pOff + 2] = iz0 * VOXEL_SIZE_METERS;
+            posScratch[pOff + 3] = (ix0 + du0) * VOXEL_SIZE_METERS;
+            posScratch[pOff + 4] = (iy0 + du1) * VOXEL_SIZE_METERS;
+            posScratch[pOff + 5] = (iz0 + du2) * VOXEL_SIZE_METERS;
+            posScratch[pOff + 6] = (ix0 + du0 + dv0) * VOXEL_SIZE_METERS;
+            posScratch[pOff + 7] = (iy0 + du1 + dv1) * VOXEL_SIZE_METERS;
+            posScratch[pOff + 8] = (iz0 + du2 + dv2) * VOXEL_SIZE_METERS;
+            posScratch[pOff + 9] = (ix0 + dv0) * VOXEL_SIZE_METERS;
+            posScratch[pOff + 10] = (iy0 + dv1) * VOXEL_SIZE_METERS;
+            posScratch[pOff + 11] = (iz0 + dv2) * VOXEL_SIZE_METERS;
+
+            normScratch[pOff] = normalX;
+            normScratch[pOff + 1] = normalY;
+            normScratch[pOff + 2] = normalZ;
+            normScratch[pOff + 3] = normalX;
+            normScratch[pOff + 4] = normalY;
+            normScratch[pOff + 5] = normalZ;
+            normScratch[pOff + 6] = normalX;
+            normScratch[pOff + 7] = normalY;
+            normScratch[pOff + 8] = normalZ;
+            normScratch[pOff + 9] = normalX;
+            normScratch[pOff + 10] = normalY;
+            normScratch[pOff + 11] = normalZ;
+
             const dU = (swapUv ? height : width) * metersPerVoxelUv;
             const dV = (swapUv ? width : height) * metersPerVoxelUv;
-
-            // 4 corners: v0=(0,0), v1=(du,0), v2=(du,dv), v3=(0,dv)
-            // Computed from exact integer voxel sums before scaling so shared edges match bit-for-bit in Float32.
-            posArr.push(v0x, v0y, v0z, v1x, v1y, v1z, v2x, v2y, v2z, v3x, v3y, v3z);
-
-            for (let c = 0; c < 4; c++) {
-              normArr.push(normalX, normalY, normalZ);
-            }
-
+            const uvOff = quadCount * 8;
             if (swapUv) {
-              uvArr.push(
-                uvOriginU,
-                uvOriginV,
-                uvOriginU,
-                uvOriginV + dV,
-                uvOriginU + dU,
-                uvOriginV + dV,
-                uvOriginU + dU,
-                uvOriginV,
-              );
+              uvScratch[uvOff] = uvOriginU;
+              uvScratch[uvOff + 1] = uvOriginV;
+              uvScratch[uvOff + 2] = uvOriginU;
+              uvScratch[uvOff + 3] = uvOriginV + dV;
+              uvScratch[uvOff + 4] = uvOriginU + dU;
+              uvScratch[uvOff + 5] = uvOriginV + dV;
+              uvScratch[uvOff + 6] = uvOriginU + dU;
+              uvScratch[uvOff + 7] = uvOriginV;
             } else {
-              uvArr.push(
-                uvOriginU,
-                uvOriginV,
-                uvOriginU + dU,
-                uvOriginV,
-                uvOriginU + dU,
-                uvOriginV + dV,
-                uvOriginU,
-                uvOriginV + dV,
-              );
+              uvScratch[uvOff] = uvOriginU;
+              uvScratch[uvOff + 1] = uvOriginV;
+              uvScratch[uvOff + 2] = uvOriginU + dU;
+              uvScratch[uvOff + 3] = uvOriginV;
+              uvScratch[uvOff + 4] = uvOriginU + dU;
+              uvScratch[uvOff + 5] = uvOriginV + dV;
+              uvScratch[uvOff + 6] = uvOriginU;
+              uvScratch[uvOff + 7] = uvOriginV + dV;
             }
 
-            matArr.push(
-              texLayer,
-              ao00,
-              matId,
-              texLayer,
-              ao10,
-              matId,
-              texLayer,
-              ao11,
-              matId,
-              texLayer,
-              ao01,
-              matId,
-            );
+            matScratch[pOff] = texLayer;
+            matScratch[pOff + 1] = ao00;
+            matScratch[pOff + 2] = matId;
+            matScratch[pOff + 3] = texLayer;
+            matScratch[pOff + 4] = ao10;
+            matScratch[pOff + 5] = matId;
+            matScratch[pOff + 6] = texLayer;
+            matScratch[pOff + 7] = ao11;
+            matScratch[pOff + 8] = matId;
+            matScratch[pOff + 9] = texLayer;
+            matScratch[pOff + 10] = ao01;
+            matScratch[pOff + 11] = matId;
 
-            // Prevent AO diagonal anisotropy by choosing the brighter diagonal; maintain CCW winding!
-            // Note: basis (axis, uAxis, vAxis) is always right-handed ((axis+1)%3, (axis+2)%3),
-            // so du x dv points in +axis! Thus dirSign > 0 needs (0,1,2, 0,2,3) and dirSign < 0 needs (0,2,1, 0,3,2).
+            const vertBase = quadCount * 4;
+            const iOff = quadCount * 6;
             const flipDiag = ao00 + ao11 < ao10 + ao01;
             if (dirSign > 0) {
               if (flipDiag) {
-                idxArr.push(
-                  vertBase + 1,
-                  vertBase + 2,
-                  vertBase + 3,
-                  vertBase + 1,
-                  vertBase + 3,
-                  vertBase + 0,
-                );
+                idxScratch[iOff] = vertBase + 1;
+                idxScratch[iOff + 1] = vertBase + 2;
+                idxScratch[iOff + 2] = vertBase + 3;
+                idxScratch[iOff + 3] = vertBase + 1;
+                idxScratch[iOff + 4] = vertBase + 3;
+                idxScratch[iOff + 5] = vertBase + 0;
               } else {
-                idxArr.push(
-                  vertBase + 0,
-                  vertBase + 1,
-                  vertBase + 2,
-                  vertBase + 0,
-                  vertBase + 2,
-                  vertBase + 3,
-                );
+                idxScratch[iOff] = vertBase + 0;
+                idxScratch[iOff + 1] = vertBase + 1;
+                idxScratch[iOff + 2] = vertBase + 2;
+                idxScratch[iOff + 3] = vertBase + 0;
+                idxScratch[iOff + 4] = vertBase + 2;
+                idxScratch[iOff + 5] = vertBase + 3;
               }
             } else if (flipDiag) {
-              idxArr.push(
-                vertBase + 1,
-                vertBase + 3,
-                vertBase + 2,
-                vertBase + 1,
-                vertBase + 0,
-                vertBase + 3,
-              );
+              idxScratch[iOff] = vertBase + 1;
+              idxScratch[iOff + 1] = vertBase + 3;
+              idxScratch[iOff + 2] = vertBase + 2;
+              idxScratch[iOff + 3] = vertBase + 1;
+              idxScratch[iOff + 4] = vertBase + 0;
+              idxScratch[iOff + 5] = vertBase + 3;
             } else {
-              idxArr.push(
-                vertBase + 0,
-                vertBase + 2,
-                vertBase + 1,
-                vertBase + 0,
-                vertBase + 3,
-                vertBase + 2,
-              );
+              idxScratch[iOff] = vertBase + 0;
+              idxScratch[iOff + 1] = vertBase + 2;
+              idxScratch[iOff + 2] = vertBase + 1;
+              idxScratch[iOff + 3] = vertBase + 0;
+              idxScratch[iOff + 4] = vertBase + 3;
+              idxScratch[iOff + 5] = vertBase + 2;
             }
 
             quadCount++;
@@ -538,11 +777,11 @@ function greedyMeshSurface(
   }
 
   return {
-    positions: new Float32Array(posArr),
-    normals: new Float32Array(normArr),
-    uvs: new Float32Array(uvArr),
-    materialData: new Float32Array(matArr),
-    indices: new Uint32Array(idxArr),
+    positions: posScratch.slice(0, quadCount * 12),
+    normals: normScratch.slice(0, quadCount * 12),
+    uvs: uvScratch.slice(0, quadCount * 8),
+    materialData: matScratch.slice(0, quadCount * 12),
+    indices: idxScratch.slice(0, quadCount * 6),
     quadCount,
   };
 }

@@ -31,13 +31,12 @@ export class ForegroundRenderLayer {
   readonly camera: PerspectiveCamera;
 
   private readonly probeIrradianceAttr = new StorageBufferAttribute(
-    new Float32Array([0.45, 0.45, 0.48, 1.0]),
+    new Float32Array([0.45, 0.45, 0.48, 1.0, 1.0, 0.95, 0.85, 1.0]),
     4,
   );
   private readonly probeIrradianceReadNode: StorageBufferNode<'vec4'>;
   private readonly probeIrradianceWriteNode: StorageBufferNode<'vec4'>;
 
-  private readonly uDirectSun = uniform(new Vector3(1.0, 0.95, 0.85));
   private readonly uSunDir = uniform(new Vector3(0.5, 0.75, 0.4).normalize());
   private readonly uWorldUpInView = uniform(new Vector3(0, 1, 0));
   /** The main pass's exposure as a multiple of its reference, so held objects dim and brighten with the scene. */
@@ -51,8 +50,8 @@ export class ForegroundRenderLayer {
 
   constructor(fov = 60, aspect = 16 / 9, near = 0.02, far = 20) {
     this.camera = new PerspectiveCamera(fov, aspect, near, far);
-    this.probeIrradianceReadNode = storage(this.probeIrradianceAttr, 'vec4', 1).toReadOnly();
-    this.probeIrradianceWriteNode = storage(this.probeIrradianceAttr, 'vec4', 1);
+    this.probeIrradianceReadNode = storage(this.probeIrradianceAttr, 'vec4', 2).toReadOnly();
+    this.probeIrradianceWriteNode = storage(this.probeIrradianceAttr, 'vec4', 2);
   }
 
   get probeWriteNode(): StorageBufferNode<'vec4'> {
@@ -81,10 +80,11 @@ export class ForegroundRenderLayer {
     const mat = new MeshBasicNodeMaterial();
 
     const probeIrr = this.probeIrradianceReadNode.element(0).xyz;
+    const directSun = this.probeIrradianceReadNode.element(1).xyz;
     const nDotL = max(float(0.0), dot(normalWorld, this.uSunDir));
     const upDot = dot(normalWorld, this.uWorldUpInView);
     const hemiBoost = mix(float(0.75), float(1.18), upDot.mul(0.5).add(0.5));
-    const totalLight = probeIrr.mul(hemiBoost).add(this.uDirectSun.mul(nDotL));
+    const totalLight = probeIrr.mul(hemiBoost).add(directSun.mul(nDotL));
 
     // Apply clean Reinhard-like compress to match main deferred output
     const litLinear = baseColorUniform.mul(totalLight).mul(this.uExposureScale);
@@ -109,12 +109,11 @@ export class ForegroundRenderLayer {
     }
     if (!hasVisibleChild) return;
 
-    const sunDirect = giPipeline.updateForegroundProbe(
+    giPipeline.updateForegroundProbe(
       renderer,
       this.worldSamplePosition,
       this.probeIrradianceWriteNode,
     );
-    this.uDirectSun.value.set(sunDirect[0], sunDirect[1], sunDirect[2]);
     this.uExposureScale.value = giPipeline.exposureScale;
 
     // Transform world-space sun & up directions into the main camera's view space to match foreground normals.

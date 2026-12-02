@@ -22,6 +22,7 @@ import {
 } from 'three/tsl';
 import {
   type ComputeNode,
+  Matrix4,
   type Node,
   type RenderTarget,
   type StorageBufferNode,
@@ -141,15 +142,15 @@ export const GLOSSY_FILTER_TAPS = 8;
 /** Radius of the spatial filter relative to the angle the lobe opens by (about its roughness squared). */
 export const GLOSSY_FILTER_LOBE_SCALE = 1.0;
 export const GLOSSY_FILTER_MAX_RADIUS_PX = 24;
+/** Side of a glossy classification tile in pixels. */
+export const GLOSSY_TILE_PX = 8;
 /** Frames of history a stochastic glossy reflection accumulates at most. */
 export const GLOSSY_HISTORY_MAX_FRAMES = 64;
 /** Frames the short history follows, which the long one is held to while the reflection changes. */
 export const GLOSSY_FAST_HISTORY_FRAMES = 4;
 /**
  * How far, in standard deviations of the short history, the long history may stray from it: while the
- * reflection moves on screen (`GLOSSY_ANTI_LAG_MOTION_PX` and more) and while it holds still. Still, there is
- * no reprojection to trail behind and the samples of a glossy finish seen edge-on spread too unevenly for a
- * tight bound: it would keep cutting the history short.
+ * reflection moves on screen (`GLOSSY_ANTI_LAG_MOTION_PX` and more) and while it holds still.
  */
 export const GLOSSY_ANTI_LAG_SIGMAS = 3;
 export const GLOSSY_ANTI_LAG_SIGMAS_STILL = 8;
@@ -200,8 +201,7 @@ const GLOSSY_NORMAL_STEPS = 44;
 
 /**
  * The glossy history's surface flag with the pixel's normal folded in: 1 + the normal's octahedral encoding on a
- * 45 x 45 lattice (about 5.5 degrees apart at most), 0 off a glossy pixel. Half precision holds every integer up to 2048
- * exactly, so the flag test (`> 0.5`) still works and the normal needs no texture of its own.
+ * 45 x 45 lattice (about 5.5 degrees apart at most), 0 off a glossy pixel.
  */
 export function encodeGlossyNormal(n: Node<'vec3'>): Node<'float'> {
   const p = n.xy.div(abs(n.x).add(abs(n.y)).add(abs(n.z))).toVar();
@@ -224,7 +224,6 @@ export function encodeGlossyNormal(n: Node<'vec3'>): Node<'float'> {
 /** The normal `encodeGlossyNormal` folded into a glossy history flag. */
 export function decodeGlossyNormal(flag: Node<'float'>): Node<'vec3'> {
   const code = flag.sub(1.0);
-  // Offset by half a step: a division of two integers may land just below the exact quotient
   const qy = floor(code.add(0.5).div(GLOSSY_NORMAL_STEPS + 1));
   const qx = code.sub(qy.mul(GLOSSY_NORMAL_STEPS + 1));
   const f = vec2(qx, qy)
@@ -250,9 +249,7 @@ export function pixelNoise2(x: Node<'float'>, y: Node<'float'>): Node<'vec2'> {
 }
 
 /**
- * Multi-bounce ambient occlusion (Jimenez et al. 2016, "Practical Real-Time Strategies for Accurate Indirect
- * Occlusion"): the occluding walls of a crease reflect light back into it, so a light surface loses far less
- * than its `visibility` while a black one loses all of it. The surface's own albedo stands in for its neighbours'.
+ * Multi-bounce ambient occlusion (Jimenez et al. 2016).
  */
 export function multiBounceAo(visibility: Node<'float'>, albedo: Node<'vec3'>): Node<'vec3'> {
   const a = albedo.mul(2.0404).sub(0.3324);
@@ -262,21 +259,9 @@ export function multiBounceAo(visibility: Node<'float'>, albedo: Node<'vec3'>): 
   return max(x, a.mul(x).add(b).mul(x).add(c).mul(x));
 }
 
-/**
- * How much of the fitted change of light along the normal a rough reflection follows. The fit of that
- * component is ill-conditioned (a small error in the mean direction is multiplied by 18), so it is damped.
- */
 const DIRECTIONAL_NORMAL_DAMPING = 0.35;
-/** Most a rough reflection is brightened toward the side the light comes from. */
 const DIRECTIONAL_GAIN_MAX = 4;
 
-/**
- * Light arriving around `lobeDir` relative to its mean over the hemisphere, from the mean direction of the
- * light over cosine-distributed rays (`meanDir`, whose length times `mean` is the first moment). Fits the light
- * as linear in direction: over the hemisphere around `normal` the cosine-weighted mean of a direction is 2/3 of
- * the normal, and its covariance is 1/4 across the normal and 1/2 along it. `lobeSpread` is the mean cosine of
- * the lobe the light is gathered over (1 for a ray, 2/3 for a cosine lobe).
- */
 export function directionalGain(
   firstMoment: Node<'vec3'>,
   mean: Node<'float'>,
@@ -304,11 +289,6 @@ export function directionalGain(
   );
 }
 
-/**
- * Environment BRDF: the share of the light arriving over a GGX lobe that a surface of specular colour `f0`
- * reflects toward the viewer, by the analytic fit of Karis 2014 ("Physically Based Shading on Mobile") to the
- * split-sum integral.
- */
 export function environmentBrdf(
   f0: Node<'vec3'>,
   roughness: Node<'float'>,
@@ -323,17 +303,6 @@ export function environmentBrdf(
   return f0.mul(scale).add(bias);
 }
 
-/**
- * The half-resolution screen GI, as four textures that are accumulated and filtered together with one set of
- * weights. `total` is the irradiance the diffuse term uses; the other three split it by where the light came
- * from, which is what gives rough reflections a direction:
- * - `total`: irradiance in rgb. a = history length out of the temporal pass, variance out of an a-trous pass.
- * - `sky`: the share of `total` that came straight from the sky in rgb, the sky's visibility in a.
- * - `sceneDir`: mean ray direction weighted by the luminance the scene bounced back (rgb). Out of the temporal
- *   pass, a = second luminance moment.
- * - `skyDir`: mean ray direction weighted by the sky's visibility (rgb). Out of the temporal pass, a = variance.
- * All are means over cosine-distributed rays, so a mean direction of 2/3 of the normal is light from everywhere.
- */
 export interface GiTextureSet {
   total: StorageTexture;
   sky: StorageTexture;
@@ -343,17 +312,11 @@ export interface GiTextureSet {
 
 export const GI_TEXTURE_KEYS = ['total', 'sky', 'sceneDir', 'skyDir'] as const;
 
-/**
- * What the glossy reflections keep from one frame to the next, at full resolution:
- * - `radiance`: accumulated reflection in rgb, history length in a (32-bit: a long history blends each frame
- *   in with a weight below half precision).
- * - `surface`: what the pixel showed, to tell whether the next frame shows the same: r = distance from the
- *   camera, g = accumulated ray length, b = roughness, a = the pixel's normal where it was glossy, 0 elsewhere
- *   (see `encodeGlossyNormal`).
- * - `moments`: the short history in rgb, the standard deviation of the luminance one frame brings in a. Kept as
- *   the deviation rather than the variance: half precision rounds a variance below 6e-8 to zero, which on a
- *   reflection that was black would hold the firefly ceiling shut against a real brightening.
- */
+export interface GuideTexturePair {
+  worldPos: StorageTexture;
+  normal: StorageTexture;
+}
+
 export interface ReflectionHistory {
   radiance: StorageTexture;
   surface: StorageTexture;
@@ -389,6 +352,8 @@ export function createLumenUniforms() {
     uCamUp: uniform(new Vector3(0, 1, 0)),
     uTanHalfFov: uniform(0.577),
     uAspect: uniform(1.777),
+    uCurrViewProj: uniform(new Matrix4()),
+    uPrevViewProj: uniform(new Matrix4()),
 
     uSunDir: uniform(new Vector3(0.58, 0.56, 0.59).normalize()),
     uSunColor: uniform(new Vector3(3.6, 3.3, 2.85)),
@@ -399,8 +364,14 @@ export function createLumenUniforms() {
     uCacheOrigin: uniform(new Vector3(0, 0, 0)),
     uCacheCellMeters: uniform(1.0),
     uCacheDims: uniform(new Vector3(48, 24, 48)),
+    uProbeUpdateMin: uniform(new Vector3(-1e9, -1e9, -1e9)),
+    uProbeUpdateMax: uniform(new Vector3(1e9, 1e9, 1e9)),
 
     uDynamicObbCount: uniform(0),
+    uDynUnionMin: uniform(new Vector3(1e9, 1e9, 1e9)),
+    uDynUnionMax: uniform(new Vector3(-1e9, -1e9, -1e9)),
+    uHasGlass: uniform(0),
+
     uFrameIndex: uniform(0),
     uScreenSize: uniform(new Vector2(1280, 720)),
     uGiSize: uniform(new Vector2(640, 360)),
@@ -440,17 +411,18 @@ export function createLumenUniforms() {
     uGlossySampleOffset: uniform(new Vector2(0, 0)),
     /** 1 while the mesh occlusion passes run, 0 while `meshAoTex` holds nothing to read. */
     uMeshAoEnabled: uniform(1),
-    // Mesh sun shadow map (see `lumen-mesh-shadow.ts`): 1 while it holds casters this frame; how a world
-    // point maps to its texel column and row (dot with xyz, plus w, in 0..1 across the map); toward the Sun in
-    // xyz and the shadow camera's plane along it in w; texels per side, meters per texel and the camera
-    // distance over which the shadows fade out
     uMeshShadowEnabled: uniform(0),
     uMeshShadowAxisX: uniform(new Vector4(0, 0, 0, 0)),
     uMeshShadowAxisY: uniform(new Vector4(0, 0, 0, 0)),
     uMeshShadowDepth: uniform(new Vector4(0, 1, 0, 0)),
     uMeshShadowParams: uniform(new Vector4(1, 1, 0, 1)),
+    /** Tight occupied UV rectangle [uMin, vMin, uMax, vMax] of active shadow casters within the shadow map. */
+    uMeshShadowUvBounds: uniform(new Vector4(0, 0, 1, 1)),
     /** How many lights of `localLights` are lit this frame (see `lumen-local-lights.ts`). */
     uLocalLightCount: uniform(0),
+    /** Exact world-space union AABB of all active local light spheres/spot-cones for register-only culling. */
+    uLocalLightMin: uniform(new Vector3(1e9, 1e9, 1e9)),
+    uLocalLightMax: uniform(new Vector3(-1e9, -1e9, -1e9)),
   };
 }
 
@@ -463,11 +435,13 @@ export interface LumenPassContext extends LumenUniforms {
   readonly gbuffer: RenderTarget;
   readonly glassTarget: RenderTarget;
   readonly hdrTarget: RenderTarget;
-  readonly prevWorldPosTex: StorageTexture;
-  readonly prevNormalTex: StorageTexture;
+  readonly guideA: GuideTexturePair;
+  readonly guideB: GuideTexturePair;
   readonly reflectionTex: StorageTexture;
   /** Share of the ambient light meshes leave each pixel, in r (see `lumen-mesh-ao-passes.ts`). */
   readonly meshAoTex: StorageTexture;
+  /** Tile mask indicating which 8x8 pixel tiles lie within the mesh occlusion radius. */
+  readonly meshAoMaskTex: StorageTexture;
   /** Distance of the nearest caster from the shadow camera's plane, 0 where none (see `lumen-mesh-shadow.ts`). */
   readonly meshShadowTex: Texture;
   /** Point and spot lights, `LOCAL_LIGHT_VEC4_COUNT` vec4s each (layout in `packLocalLights`). */
@@ -477,8 +451,7 @@ export interface LumenPassContext extends LumenUniforms {
 
 /**
  * Makes the next draws clear their target's color and depth as they start, whatever the host set, and returns
- * a function that puts the host's settings back. A draw that clears is one pass; a separate `clear()` before
- * it would be a pass of its own.
+ * a function that puts the host's settings back.
  */
 export function clearOnDraw(renderer: WebGPURenderer): () => void {
   const { autoClear, autoClearColor, autoClearDepth } = renderer;

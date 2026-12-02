@@ -13,6 +13,7 @@ import {
   positionWorld,
   storage,
   texture,
+  uniform,
   uv,
   vec3,
   vec4,
@@ -72,6 +73,7 @@ import {
 } from './lumen-gi-passes.ts';
 import {
   compareLocalLights,
+  computePackedLocalLightBounds,
   LOCAL_LIGHT_FLOATS,
   LOCAL_LIGHT_VEC4_COUNT,
   type LocalLight,
@@ -107,6 +109,7 @@ import {
   GLOSSY_BLOCK_OFFSETS,
   GLOSSY_HISTORY_EDIT_FRAMES,
   GLOSSY_HISTORY_MAX_FRAMES,
+  type GuideTexturePair,
   type LumenGiOptions,
   type LumenGiRuntimeOptions,
   type LumenPassContext,
@@ -145,10 +148,20 @@ export interface MeshGBufferMaterialOptions {
   metallic?: number;
   /** How strongly the surface glows in its own color; 0 (the default) is no glow. */
   emissiveStrength?: number;
+  /**
+   * Set true for non-moving meshes so velocity is computed from shared camera matrices in the vertex stage
+   * without per-object `VelocityNode` matrix updates or per-pixel matrix multiplications.
+   */
+  staticWorldSpace?: boolean;
 }
+
+const SHARED_CURR_VIEW_PROJ = uniform(new Matrix4());
+const SHARED_PREV_VIEW_PROJ = uniform(new Matrix4());
 
 export class LumenGiPipeline {
   readonly voxelMaterial: MeshBasicNodeMaterial;
+  /** World-space static voxel G-Buffer material (computes velocity from camera matrices without per-object updates). */
+  readonly staticVoxelMaterial: MeshBasicNodeMaterial;
   /** Material for see-through (glass) meshes, which live in a scene of their own and are drawn in their own pass. */
   readonly glassMaterial: MeshBasicNodeMaterial;
   /** Toward the body the direct light comes from (the Sun, or the Moon at night). Mirrors the sky each frame. */
@@ -194,9 +207,9 @@ export class LumenGiPipeline {
   // Temporal accumulation ping-pong (Float32: rgb = indirect irradiance, w = accumulated history frame count)
   private giHistoryA: GiTextureSet;
   private giHistoryB: GiTextureSet;
-  // Last frame's half-resolution world position and normal, which this frame's history is validated against
-  private prevWorldPosTex: StorageTexture;
-  private prevNormalTex: StorageTexture;
+  // Ping-pong half-resolution camera-relative position and unit world normal guides
+  private guideA: GuideTexturePair;
+  private guideB: GuideTexturePair;
   private giPingPong = 0;
 
   // SVGF A-Trous wavelet spatial denoising ping-pong targets
@@ -213,6 +226,8 @@ export class LumenGiPipeline {
   private reflectionPingPong = 0;
   /** What the mesh occlusion passes resolve to and the composite reads; r = share of the ambient light left. */
   private meshAoTex: StorageTexture;
+  /** Tile mask of active mesh occlusion tiles (1x1 while mesh occlusion is off). */
+  private meshAoMaskTex: StorageTexture;
   /** Resources of the mesh occlusion passes; not allocated while they are off. */
   private meshAo: { textures: StorageTexture[]; passes: ComputeNode[] } | null = null;
   private meshAoEnabled = true;
@@ -222,8 +237,13 @@ export class LumenGiPipeline {
   private readonly viewFrustum = new Frustum();
   /** Sun shadow map of the textured meshes; shrunk to one texel while mesh shadows are off. */
   private readonly meshShadow: MeshSunShadowMap;
+  private readonly cacheDispatch3D: [number, number, number] = [1, 1, 1];
   private readonly screenDispatch2D: [number, number, number] = [1, 1, 1];
   private readonly glossyDispatch2D: [number, number, number] = [1, 1, 1];
+  private hasPrevViewProj = false;
+  private prevDynUnionValid = false;
+  private readonly prevDynUnionMin = new Vector3();
+  private readonly prevDynUnionMax = new Vector3();
 
   // Point and spot lights (see `lumen-local-lights.ts`): what the host set, and the packed copy the shaders read
   private localLights: readonly LocalLight[] = [];
@@ -254,25 +274,19 @@ export class LumenGiPipeline {
   private computeCacheAtoB?: ComputeNode;
   private computeCacheBtoA?: ComputeNode;
 
+  private computeGuideWriteA?: ComputeNode;
+  private computeGuideWriteB?: ComputeNode;
   private computeScreenGiAtoBFromA?: ComputeNode;
   private computeScreenGiAtoBFromB?: ComputeNode;
   private computeScreenGiBtoAFromA?: ComputeNode;
   private computeScreenGiBtoAFromB?: ComputeNode;
+  private screenGiBatches: ComputeNode[][] = [];
 
-  // Multi-pass SVGF Ā-Trous wavelet spatial denoiser passes (4 or 5 passes; output always lands in `atrousPing`)
-  private computeAtrous1ToPingFromB?: ComputeNode;
-  private computeAtrous1ToPingFromA?: ComputeNode;
-  private computeAtrous1ToPongFromB?: ComputeNode;
-  private computeAtrous1ToPongFromA?: ComputeNode;
-  private computeAtrous2PingToPong?: ComputeNode;
-  private computeAtrous2PongToPing?: ComputeNode;
-  private computeAtrous4PongToPing?: ComputeNode;
-  private computeAtrous4PingToPong?: ComputeNode;
-  private computeAtrous8PongToPing?: ComputeNode;
-  private computeAtrous8PingToPong?: ComputeNode;
-  private computeAtrous16PongToPing?: ComputeNode;
+  // Multi-pass SVGF Ā-Trous wavelet spatial denoiser nodes & pre-built compute batches (output always lands in `atrousPing`)
+  private atrousComputeNodes: ComputeNode[] = [];
+  private atrousBatches4: ComputeNode[][] = [];
+  private atrousBatches5: ComputeNode[][] = [];
 
-  private computeGuideHistory?: ComputeNode;
   private computeReflectionFromA?: ComputeNode;
   private computeReflectionFromB?: ComputeNode;
 
@@ -310,7 +324,6 @@ export class LumenGiPipeline {
   private probeDebugScene: Scene | null = null;
 
   private frameCounter = 0;
-  private _lastSimWorld: SimulationWorld | null = null;
 
   constructor(
     simWorld: SimulationWorld,
@@ -363,6 +376,10 @@ export class LumenGiPipeline {
     this.uniforms.uCacheDims.value.set(dims[0], dims[1], dims[2]);
 
     const totalProbes = dims[0] * dims[1] * dims[2];
+    const cacheGroupsX = Math.ceil(dims[0] / 4);
+    this.cacheDispatch3D[0] = Math.ceil(cacheGroupsX / 4);
+    this.cacheDispatch3D[1] = Math.ceil(dims[1] / 4);
+    this.cacheDispatch3D[2] = Math.ceil(dims[2] / 4);
     this.cacheArrayA = new Float32Array(totalProbes * 4);
     this.cacheArrayB = new Float32Array(totalProbes * 4);
     this.cacheAttrA = new StorageBufferAttribute(this.cacheArrayA, 4);
@@ -373,8 +390,10 @@ export class LumenGiPipeline {
     this.cacheReadBNode = storage(this.cacheAttrB, 'vec4', totalProbes).toReadOnly();
     this.cacheWriteANode = storage(this.cacheAttrA, 'vec4', totalProbes);
 
-    const { material, mrtNode } = this.buildVoxelGBufferMaterial(voxelTextureArray);
-    this.voxelMaterial = material;
+    const { dynamicMaterial, staticMaterial, mrtNode } =
+      this.buildVoxelGBufferMaterials(voxelTextureArray);
+    this.voxelMaterial = dynamicMaterial;
+    this.staticVoxelMaterial = staticMaterial;
     this.gbufferMrtNode = mrtNode;
     this.glassMaterial = new MeshBasicNodeMaterial();
     this.glassMrtNode = mrt({
@@ -407,12 +426,16 @@ export class LumenGiPipeline {
     });
     this.giHistoryA = this.createGiTextureSet(true);
     this.giHistoryB = this.createGiTextureSet(true);
-    this.prevWorldPosTex = this.createGiStorageTex(this.giWidth, this.giHeight);
-    this.prevNormalTex = this.createGiStorageTex(this.giWidth, this.giHeight);
+    this.guideA = this.createGuideTexturePair();
+    this.guideB = this.createGuideTexturePair();
     this.atrousPing = this.createGiTextureSet(false);
     this.atrousPong = this.createGiTextureSet(false);
     this.reflectionTex = this.createGiStorageTex(this.width, this.height);
     this.meshAoTex = this.createMeshAoStorageTex(this.width, this.height);
+    this.meshAoMaskTex = this.createMeshAoStorageTex(
+      Math.ceil(this.width / MESH_AO_TILE_PX),
+      Math.ceil(this.height / MESH_AO_TILE_PX),
+    );
     this.meshShadow = new MeshSunShadowMap(this.uniforms);
 
     this.setRuntimeOptions({
@@ -474,6 +497,11 @@ export class LumenGiPipeline {
     // Off, the texture the composite reads shrinks to one texel, which it then does not read. The typings
     // ask for a depth, which a 2D texture ignores.
     this.meshAoTex.setSize(enabled ? this.width : 1, enabled ? this.height : 1, 1);
+    this.meshAoMaskTex.setSize(
+      enabled ? Math.ceil(this.width / MESH_AO_TILE_PX) : 1,
+      enabled ? Math.ceil(this.height / MESH_AO_TILE_PX) : 1,
+      1,
+    );
     // Before the first build there is nothing to replace
     if (this.computeReflectionFromA) this.buildMeshAoResources();
   }
@@ -640,6 +668,12 @@ export class LumenGiPipeline {
     this.localLightSources.set(this.localLightSourceScratch);
     this.localLightAttr.needsUpdate = true;
     this.uniforms.uLocalLightCount.value = count;
+    const [lMinX, lMinY, lMinZ, lMaxX, lMaxY, lMaxZ] = computePackedLocalLightBounds(
+      scratch,
+      count,
+    );
+    this.uniforms.uLocalLightMin.value.set(lMinX, lMinY, lMinZ);
+    this.uniforms.uLocalLightMax.value.set(lMaxX, lMaxY, lMaxZ);
     if (change === 'changed') {
       this.markWorldEdited();
       // The glossy reflections too: their own check for a change compares brightness only, and would keep
@@ -675,15 +709,19 @@ export class LumenGiPipeline {
     this.hdrTarget = this.createHdrTarget(w, h);
     this.giHistoryA = this.createGiTextureSet(true);
     this.giHistoryB = this.createGiTextureSet(true);
-    this.prevWorldPosTex = this.createGiStorageTex(this.giWidth, this.giHeight);
-    this.prevNormalTex = this.createGiStorageTex(this.giWidth, this.giHeight);
+    this.guideA = this.createGuideTexturePair();
+    this.guideB = this.createGuideTexturePair();
     this.atrousPing = this.createGiTextureSet(false);
     this.atrousPong = this.createGiTextureSet(false);
     this.reflectionTex = this.createGiStorageTex(w, h);
     this.meshAoTex = this.meshAoEnabled
       ? this.createMeshAoStorageTex(w, h)
       : this.createMeshAoStorageTex(1, 1);
+    this.meshAoMaskTex = this.meshAoEnabled
+      ? this.createMeshAoStorageTex(Math.ceil(w / MESH_AO_TILE_PX), Math.ceil(h / MESH_AO_TILE_PX))
+      : this.createMeshAoStorageTex(1, 1);
     this.frameCounter = 0;
+    this.hasPrevViewProj = false;
     this.resetScreenHistoryNextFrame = true;
 
     this.buildComputeAndCompositePipelines();
@@ -703,6 +741,16 @@ export class LumenGiPipeline {
   ): void {
     camera.updateMatrixWorld();
     this.uniforms.uCameraPos.value.setFromMatrixPosition(camera.matrixWorld);
+    _viewProjection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+    this.uniforms.uCurrViewProj.value.copy(_viewProjection);
+    SHARED_CURR_VIEW_PROJ.value.copy(_viewProjection);
+    if (!this.hasPrevViewProj) {
+      this.uniforms.uPrevViewProj.value.copy(_viewProjection);
+      SHARED_PREV_VIEW_PROJ.value.copy(_viewProjection);
+      this.hasPrevViewProj = true;
+    } else {
+      SHARED_PREV_VIEW_PROJ.value.copy(this.uniforms.uPrevViewProj.value);
+    }
 
     const syncRes = this.gpuBuffers.sync(simWorld, [
       this.uniforms.uCameraPos.value.x,
@@ -714,6 +762,19 @@ export class LumenGiPipeline {
     }
 
     this.uniforms.uDynamicObbCount.value = syncRes.activeDynamicCount;
+    const dynBox =
+      syncRes.activeDynamicCount > 0 &&
+      syncRes.dynUnionAabb !== null &&
+      syncRes.dynUnionAabb[0] <= syncRes.dynUnionAabb[3]
+        ? syncRes.dynUnionAabb
+        : null;
+    if (dynBox) {
+      this.uniforms.uDynUnionMin.value.set(dynBox[0], dynBox[1], dynBox[2]);
+      this.uniforms.uDynUnionMax.value.set(dynBox[3], dynBox[4], dynBox[5]);
+    } else {
+      this.uniforms.uDynUnionMin.value.set(1e9, 1e9, 1e9);
+      this.uniforms.uDynUnionMax.value.set(-1e9, -1e9, -1e9);
+    }
     const settledThisFrame = this.prevAnyDynamicAwake && !syncRes.anyDynamicAwake;
     this.prevAnyDynamicAwake = syncRes.anyDynamicAwake;
     if (syncRes.anyDynamicAwake) {
@@ -774,6 +835,7 @@ export class LumenGiPipeline {
 
     // 1b. Nearest see-through surface per pixel. With no glass around, the target only needs clearing once
     // after the last pane went away.
+    this.uniforms.uHasGlass.value = glassScene !== null ? 1 : 0;
     if (glassScene || this.glassTargetHasContent) {
       renderer.setRenderTarget(this.glassTarget);
       renderer.setMRT(this.glassMrtNode);
@@ -806,10 +868,61 @@ export class LumenGiPipeline {
       settledThisFrame ||
       syncRes.dynamicLayoutChanged;
     if (needProbeMaskUpdate) {
+      if (this.probeMasksDirty || syncRes.dynamicLayoutChanged) {
+        this.uniforms.uProbeUpdateMin.value.set(-1e9, -1e9, -1e9);
+        this.uniforms.uProbeUpdateMax.value.set(1e9, 1e9, 1e9);
+      } else {
+        let uMinX = Infinity;
+        let uMinY = Infinity;
+        let uMinZ = Infinity;
+        let uMaxX = -Infinity;
+        let uMaxY = -Infinity;
+        let uMaxZ = -Infinity;
+        const sb = syncRes.dirtyStaticAabb;
+        if (sb) {
+          uMinX = Math.min(uMinX, sb[0]);
+          uMinY = Math.min(uMinY, sb[1]);
+          uMinZ = Math.min(uMinZ, sb[2]);
+          uMaxX = Math.max(uMaxX, sb[3]);
+          uMaxY = Math.max(uMaxY, sb[4]);
+          uMaxZ = Math.max(uMaxZ, sb[5]);
+        }
+        if (dynBox) {
+          uMinX = Math.min(uMinX, dynBox[0]);
+          uMinY = Math.min(uMinY, dynBox[1]);
+          uMinZ = Math.min(uMinZ, dynBox[2]);
+          uMaxX = Math.max(uMaxX, dynBox[3]);
+          uMaxY = Math.max(uMaxY, dynBox[4]);
+          uMaxZ = Math.max(uMaxZ, dynBox[5]);
+        }
+        if (this.prevDynUnionValid) {
+          uMinX = Math.min(uMinX, this.prevDynUnionMin.x);
+          uMinY = Math.min(uMinY, this.prevDynUnionMin.y);
+          uMinZ = Math.min(uMinZ, this.prevDynUnionMin.z);
+          uMaxX = Math.max(uMaxX, this.prevDynUnionMax.x);
+          uMaxY = Math.max(uMaxY, this.prevDynUnionMax.y);
+          uMaxZ = Math.max(uMaxZ, this.prevDynUnionMax.z);
+        }
+        const pad = this.cacheGrid.cellSizeMeters * 1.5;
+        if (uMinX <= uMaxX) {
+          this.uniforms.uProbeUpdateMin.value.set(uMinX - pad, uMinY - pad, uMinZ - pad);
+          this.uniforms.uProbeUpdateMax.value.set(uMaxX + pad, uMaxY + pad, uMaxZ + pad);
+        } else {
+          this.uniforms.uProbeUpdateMin.value.set(1e9, 1e9, 1e9);
+          this.uniforms.uProbeUpdateMax.value.set(-1e9, -1e9, -1e9);
+        }
+      }
       renderer.compute(
         this.cachePingPong === 0 ? this.computeProbeMasksA! : this.computeProbeMasksB!,
       );
       this.probeMasksDirty = false;
+    }
+    if (dynBox) {
+      this.prevDynUnionMin.set(dynBox[0], dynBox[1], dynBox[2]);
+      this.prevDynUnionMax.set(dynBox[3], dynBox[4], dynBox[5]);
+      this.prevDynUnionValid = true;
+    } else {
+      this.prevDynUnionValid = false;
     }
 
     // Warm-up all 4 slices of the World-Space Radiance Cache on startup and mode switchback
@@ -817,10 +930,10 @@ export class LumenGiPipeline {
     if (this.lumenWarmupFrames > 0) this.lumenWarmupFrames--;
     for (let c = 0; c < cacheIterations; c++) {
       if (this.cachePingPong === 0) {
-        renderer.compute(this.computeCacheAtoB!);
+        renderer.compute(this.computeCacheAtoB!, this.cacheDispatch3D);
         this.cachePingPong = 1;
       } else {
-        renderer.compute(this.computeCacheBtoA!);
+        renderer.compute(this.computeCacheBtoA!, this.cacheDispatch3D);
         this.cachePingPong = 0;
       }
       if (cacheIterations > 1) {
@@ -829,50 +942,27 @@ export class LumenGiPipeline {
     }
 
     const latestCacheIsB = this.cachePingPong === 1;
+    const cacheIndex = latestCacheIsB ? 1 : 0;
     this.uniforms.uResetScreenHistory.value = this.resetScreenHistoryNextFrame ? 1 : 0;
     this.resetScreenHistoryNextFrame = false;
     const wroteB = this.giPingPong === 0;
+    const guideIndex = wroteB ? 1 : 0;
     gpuTimer?.mark('screenGi');
-    if (wroteB) {
-      renderer.compute(
-        latestCacheIsB ? this.computeScreenGiAtoBFromB! : this.computeScreenGiAtoBFromA!,
-        this.giDispatch2D,
-      );
-      this.giPingPong = 1;
-    } else {
-      renderer.compute(
-        latestCacheIsB ? this.computeScreenGiBtoAFromB! : this.computeScreenGiBtoAFromA!,
-        this.giDispatch2D,
-      );
-      this.giPingPong = 0;
-    }
+    renderer.compute(this.screenGiBatches[cacheIndex * 2 + guideIndex]!);
+    this.giPingPong = wroteB ? 1 : 0;
 
     gpuTimer?.mark('giDenoise');
-    if (this.atrousPassCount === 4) {
-      renderer.compute(
-        wroteB ? this.computeAtrous1ToPongFromB! : this.computeAtrous1ToPongFromA!,
-        this.giDispatch2D,
-      );
-      renderer.compute(this.computeAtrous2PongToPing!, this.giDispatch2D);
-      renderer.compute(this.computeAtrous4PingToPong!, this.giDispatch2D);
-      renderer.compute(this.computeAtrous8PongToPing!, this.giDispatch2D);
-    } else {
-      renderer.compute(
-        wroteB ? this.computeAtrous1ToPingFromB! : this.computeAtrous1ToPingFromA!,
-        this.giDispatch2D,
-      );
-      renderer.compute(this.computeAtrous2PingToPong!, this.giDispatch2D);
-      renderer.compute(this.computeAtrous4PongToPing!, this.giDispatch2D);
-      renderer.compute(this.computeAtrous8PingToPong!, this.giDispatch2D);
-      renderer.compute(this.computeAtrous16PongToPing!, this.giDispatch2D);
-    }
+    renderer.compute(
+      this.atrousPassCount === 4
+        ? this.atrousBatches4[guideIndex]!
+        : this.atrousBatches5[guideIndex]!,
+    );
 
     // Reflection rays read the radiance cache the composite reads. The mirror pass comes first; then glossy
     // pixels get their resolved reflection written back over what it left for them (with glossy reflections
     // off, what it wrote is already what the composite reads). All of it is one compute pass: its small
     // passes would otherwise spend more on starting and ending a pass each than on their work.
     gpuTimer?.mark('reflection');
-    const cacheIndex = latestCacheIsB ? 1 : 0;
     const stochastic = this.stochasticGlossy;
     if (stochastic) {
       // Glossy rays are filtered over their neighbourhood, accumulated over time, then blurred a little
@@ -888,10 +978,6 @@ export class LumenGiPipeline {
       );
     }
 
-    // Last, after every pass that validates its history against last frame's surfaces
-    gpuTimer?.mark('screenGi');
-    renderer.compute(this.computeGuideHistory!, this.giDispatch2D);
-
     // With no mesh near the view the occlusion is 1 everywhere, and the composite is told not to read it
     const meshAoActive = this.meshAo !== null && this.anyMeshNearView(camera);
     this.uniforms.uMeshAoEnabled.value = meshAoActive ? 1 : 0;
@@ -902,7 +988,7 @@ export class LumenGiPipeline {
 
     // 3. Full-Res Crisp Sun Shadow + Demodulated GI Upsample Composite
     gpuTimer?.mark('composite');
-    const activeComposite = this.cachePingPong === 1 ? this.compositeQuadB! : this.compositeQuadA!;
+    const activeComposite = latestCacheIsB ? this.compositeQuadB! : this.compositeQuadA!;
     // A debug view is not a lit frame, so it is not metered
     if (this.stepExposureAndCheckMeter() && this.uniforms.uReflectionDebugView.value === 0) {
       // A few times a second: composite to linear HDR, meter it, then tone map it to the output
@@ -931,21 +1017,23 @@ export class LumenGiPipeline {
       }
     }
 
+    this.uniforms.uPrevViewProj.value.copy(this.uniforms.uCurrViewProj.value);
+    SHARED_PREV_VIEW_PROJ.value.copy(this.uniforms.uCurrViewProj.value);
     this.uniforms.uPrevCameraPos.value.copy(this.uniforms.uCameraPos.value);
     this.uniforms.uPrevCamForward.value.copy(this.uniforms.uCamForward.value);
     this.uniforms.uPrevCamRight.value.copy(this.uniforms.uCamRight.value);
     this.uniforms.uPrevCamUp.value.copy(this.uniforms.uCamUp.value);
     this.uniforms.uPrevTanHalfFov.value = this.uniforms.uTanHalfFov.value;
     this.uniforms.uPrevAspect.value = this.uniforms.uAspect.value;
-
-    this._lastSimWorld = simWorld;
   }
 
   /** Whether a mesh, or the reach of its occlusion around it, is within the camera's view. */
   private anyMeshNearView(camera: PerspectiveCamera): boolean {
     if (this.sceneMeshes.length === 0) return false;
-    _viewProjection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
-    this.viewFrustum.setFromProjectionMatrix(_viewProjection, camera.coordinateSystem);
+    this.viewFrustum.setFromProjectionMatrix(
+      this.uniforms.uCurrViewProj.value,
+      camera.coordinateSystem,
+    );
     for (const { sphere } of this.sceneMeshes) {
       _meshReach.copy(sphere);
       _meshReach.radius += MESH_AO_RADIUS_METERS;
@@ -963,10 +1051,11 @@ export class LumenGiPipeline {
       gbuffer: this.gbuffer,
       glassTarget: this.glassTarget,
       hdrTarget: this.hdrTarget,
-      prevWorldPosTex: this.prevWorldPosTex,
-      prevNormalTex: this.prevNormalTex,
+      guideA: this.guideA,
+      guideB: this.guideB,
       reflectionTex: this.reflectionTex,
       meshAoTex: this.meshAoTex,
+      meshAoMaskTex: this.meshAoMaskTex,
       meshShadowTex: this.meshShadow.target.texture,
       localLights: this.localLightNode,
       materialProp: (mat, slot) => readMaterialProp(this.gpuBuffers, mat, slot),
@@ -1037,22 +1126,13 @@ export class LumenGiPipeline {
       this.computeProbeMasksB!,
       this.computeCacheAtoB!,
       this.computeCacheBtoA!,
+      this.computeGuideWriteA!,
+      this.computeGuideWriteB!,
       this.computeScreenGiAtoBFromA!,
       this.computeScreenGiAtoBFromB!,
       this.computeScreenGiBtoAFromA!,
       this.computeScreenGiBtoAFromB!,
-      this.computeAtrous1ToPingFromB!,
-      this.computeAtrous1ToPingFromA!,
-      this.computeAtrous1ToPongFromB!,
-      this.computeAtrous1ToPongFromA!,
-      this.computeAtrous2PingToPong!,
-      this.computeAtrous2PongToPing!,
-      this.computeAtrous4PongToPing!,
-      this.computeAtrous4PingToPong!,
-      this.computeAtrous8PongToPing!,
-      this.computeAtrous8PingToPong!,
-      this.computeAtrous16PongToPing!,
-      this.computeGuideHistory!,
+      ...this.atrousComputeNodes,
       this.computeReflectionFromA!,
       this.computeReflectionFromB!,
       ...this.glossyComputeNodes(),
@@ -1067,9 +1147,14 @@ export class LumenGiPipeline {
     const total = computeNodes.length + 5;
     options.onProgress?.(0, total);
 
-    await renderer.compileComputeAsync(computeNodes, (ev) => {
-      options.onProgress?.(ev.loaded, total);
-    });
+    // Compile compute shaders in bounded chunks so WebGPU / Metal compiler XPC services never drop the device
+    const compileChunkSize = 6;
+    for (let start = 0; start < computeNodes.length; start += compileChunkSize) {
+      const slice = computeNodes.slice(start, start + compileChunkSize);
+      await renderer.compileComputeAsync(slice, (ev) => {
+        options.onProgress?.(start + ev.loaded, total);
+      });
+    }
 
     const prevTarget = renderer.getRenderTarget();
     const prevMrt = renderer.getMRT();
@@ -1178,41 +1263,19 @@ export class LumenGiPipeline {
   }
 
   /**
-   * Samples indirect irradiance directly from the active GPU World-Space Radiance Cache (1-thread compute)
-   * into `targetWriteNode` (no CPU readback),
-   * and returns directional direct sunlight visibility at `worldAnchor`.
+   * Samples indirect irradiance and direct sunlight visibility directly on the GPU (1-thread compute)
+   * into `targetWriteNode` (element 0 = indirect irradiance, element 1 = direct sun; zero CPU raycast).
    */
   updateForegroundProbe(
     renderer: WebGPURenderer,
     worldAnchor: Vector3,
     targetWriteNode: StorageBufferNode<'vec4'>,
-  ): [number, number, number] {
+  ): void {
     this.uniforms.uFgAnchor.value.copy(worldAnchor);
 
     const pair = this.getOrCreateForegroundProbePair(targetWriteNode);
-
     const activeNode = this.cachePingPong === 1 ? pair.fromB : pair.fromA;
     renderer.compute(activeNode);
-
-    const sim = this._lastSimWorld;
-    if (!sim) {
-      return [this.sunColor.x * 0.45, this.sunColor.y * 0.45, this.sunColor.z * 0.45];
-    }
-
-    const sunVis = sim.traceLight(
-      worldAnchor.x,
-      worldAnchor.y,
-      worldAnchor.z,
-      this.sunDirection.x,
-      this.sunDirection.y,
-      this.sunDirection.z,
-      140,
-    );
-    return [
-      this.sunColor.x * sunVis.transmittance[0] * 0.48,
-      this.sunColor.y * sunVis.transmittance[1] * 0.48,
-      this.sunColor.z * sunVis.transmittance[2] * 0.48,
-    ];
   }
 
   dispose(): void {
@@ -1222,6 +1285,7 @@ export class LumenGiPipeline {
     this.meterTarget.dispose();
     this.meshShadow.dispose();
     this.voxelMaterial.dispose();
+    this.staticVoxelMaterial.dispose();
     this.glassMaterial.dispose();
     if (this.probeDebugMesh) {
       this.probeDebugMesh.geometry.dispose();
@@ -1234,22 +1298,13 @@ export class LumenGiPipeline {
     this.computeProbeMasksB?.dispose();
     this.computeCacheAtoB?.dispose();
     this.computeCacheBtoA?.dispose();
+    this.computeGuideWriteA?.dispose();
+    this.computeGuideWriteB?.dispose();
     this.computeScreenGiAtoBFromA?.dispose();
     this.computeScreenGiAtoBFromB?.dispose();
     this.computeScreenGiBtoAFromA?.dispose();
     this.computeScreenGiBtoAFromB?.dispose();
-    this.computeAtrous1ToPingFromB?.dispose();
-    this.computeAtrous1ToPingFromA?.dispose();
-    this.computeAtrous1ToPongFromB?.dispose();
-    this.computeAtrous1ToPongFromA?.dispose();
-    this.computeAtrous2PingToPong?.dispose();
-    this.computeAtrous2PongToPing?.dispose();
-    this.computeAtrous4PongToPing?.dispose();
-    this.computeAtrous4PingToPong?.dispose();
-    this.computeAtrous8PongToPing?.dispose();
-    this.computeAtrous8PingToPong?.dispose();
-    this.computeAtrous16PongToPing?.dispose();
-    this.computeGuideHistory?.dispose();
+    for (const node of this.atrousComputeNodes) node.dispose();
     this.computeReflectionFromA?.dispose();
     this.computeReflectionFromB?.dispose();
     this.disposeGlossyResources();
@@ -1259,22 +1314,16 @@ export class LumenGiPipeline {
     this.computeProbeMasksB = undefined;
     this.computeCacheAtoB = undefined;
     this.computeCacheBtoA = undefined;
+    this.computeGuideWriteA = undefined;
+    this.computeGuideWriteB = undefined;
     this.computeScreenGiAtoBFromA = undefined;
     this.computeScreenGiAtoBFromB = undefined;
     this.computeScreenGiBtoAFromA = undefined;
     this.computeScreenGiBtoAFromB = undefined;
-    this.computeAtrous1ToPingFromB = undefined;
-    this.computeAtrous1ToPingFromA = undefined;
-    this.computeAtrous1ToPongFromB = undefined;
-    this.computeAtrous1ToPongFromA = undefined;
-    this.computeAtrous2PingToPong = undefined;
-    this.computeAtrous2PongToPing = undefined;
-    this.computeAtrous4PongToPing = undefined;
-    this.computeAtrous4PingToPong = undefined;
-    this.computeAtrous8PongToPing = undefined;
-    this.computeAtrous8PingToPong = undefined;
-    this.computeAtrous16PongToPing = undefined;
-    this.computeGuideHistory = undefined;
+    this.screenGiBatches = [];
+    this.atrousComputeNodes = [];
+    this.atrousBatches4 = [];
+    this.atrousBatches5 = [];
     this.computeReflectionFromA = undefined;
     this.computeReflectionFromB = undefined;
 
@@ -1311,10 +1360,13 @@ export class LumenGiPipeline {
     for (const set of [this.giHistoryA, this.giHistoryB, this.atrousPing, this.atrousPong]) {
       for (const key of GI_TEXTURE_KEYS) set[key].dispose();
     }
-    this.prevWorldPosTex.dispose();
-    this.prevNormalTex.dispose();
+    for (const guide of [this.guideA, this.guideB]) {
+      guide.worldPos.dispose();
+      guide.normal.dispose();
+    }
     this.reflectionTex.dispose();
     this.meshAoTex.dispose();
+    this.meshAoMaskTex.dispose();
   }
 
   private createGBufferTarget(w: number, h: number): RenderTarget {
@@ -1385,6 +1437,13 @@ export class LumenGiPipeline {
     };
   }
 
+  private createGuideTexturePair(): GuideTexturePair {
+    return {
+      worldPos: this.createGiStorageTex(this.giWidth, this.giHeight),
+      normal: this.createGiStorageTex(this.giWidth, this.giHeight),
+    };
+  }
+
   /** The temporal history is 32-bit: a long history blends each frame in with a weight below half precision. */
   private createGiTextureSet(history: boolean): GiTextureSet {
     const create = () =>
@@ -1428,6 +1487,14 @@ export class LumenGiPipeline {
     const roughness = float(options.roughness ?? 0.6);
     const metallic = float(options.metallic ?? 0.3);
     const emissiveLuma = float(options.emissiveStrength ?? 0);
+    const velNode = options.staticWorldSpace
+      ? (() => {
+          const wp4 = vec4(positionWorld, 1.0);
+          const cc = SHARED_CURR_VIEW_PROJ.mul(wp4).toVertexStage();
+          const pc = SHARED_PREV_VIEW_PROJ.mul(wp4).toVertexStage();
+          return cc.xy.div(cc.w).sub(pc.xy.div(pc.w));
+        })()
+      : (velocity as unknown as Node<'vec2'>);
 
     const material = new MeshBasicNodeMaterial();
     material.userData[MESH_GBUFFER_MATERIAL_FLAG] = true;
@@ -1437,13 +1504,21 @@ export class LumenGiPipeline {
       albedo: vec4(texel.xyz, 1.0),
       normal: vec4(normalWorld.xyz.mul(0.5).add(0.5), roughness),
       worldRelPos: vec4(positionWorld.xyz.sub(cameraPosition), emissiveLuma.add(1.0)),
-      velocity: vec4(velocity as unknown as Node<'vec2'>, metallic, float(GBUFFER_SURFACE_MESH)),
+      velocity: vec4(velNode, metallic, float(GBUFFER_SURFACE_MESH)),
     });
     return material;
   }
 
-  private buildVoxelGBufferMaterial(voxelTextureArray: DataArrayTexture): {
-    material: MeshBasicNodeMaterial;
+  private buildStaticScreenVelocityNode(): Node<'vec2'> {
+    const worldPos4 = vec4(positionWorld, 1.0);
+    const currClip = this.uniforms.uCurrViewProj.mul(worldPos4).toVertexStage();
+    const prevClip = this.uniforms.uPrevViewProj.mul(worldPos4).toVertexStage();
+    return currClip.xy.div(currClip.w).sub(prevClip.xy.div(prevClip.w));
+  }
+
+  private buildVoxelGBufferMaterials(voxelTextureArray: DataArrayTexture): {
+    dynamicMaterial: MeshBasicNodeMaterial;
+    staticMaterial: MeshBasicNodeMaterial;
     mrtNode: MRTNode;
   } {
     const aMatData = attribute('aMaterialData', 'vec3');
@@ -1459,8 +1534,8 @@ export class LumenGiPipeline {
     const metallic = matProps1.w;
     const emissiveLuma = dot(matProps1.xyz, vec3(0.333, 0.333, 0.334));
 
-    const material = new MeshBasicNodeMaterial();
-    material.colorNode = vec4(sampledTexel.xyz, vertAO);
+    const dynamicMaterial = new MeshBasicNodeMaterial();
+    dynamicMaterial.colorNode = vec4(sampledTexel.xyz, vertAO);
 
     const mrtNode = mrt({
       albedo: vec4(sampledTexel.xyz, vertAO),
@@ -1470,14 +1545,23 @@ export class LumenGiPipeline {
       velocity: vec4(velocity as unknown as Node<'vec2'>, metallic, float(GBUFFER_SURFACE_VOXEL)),
     });
 
-    return { material, mrtNode };
+    const staticVel = this.buildStaticScreenVelocityNode();
+    const staticMaterial = new MeshBasicNodeMaterial();
+    staticMaterial.colorNode = vec4(sampledTexel.xyz, vertAO);
+    staticMaterial.mrtNode = mrt({
+      albedo: vec4(sampledTexel.xyz, vertAO),
+      normal: vec4(normalWorld.xyz.mul(0.5).add(0.5), roughness),
+      worldRelPos: vec4(positionWorld.xyz.sub(this.uniforms.uCameraPos), emissiveLuma.add(1.0)),
+      velocity: vec4(staticVel, metallic, float(GBUFFER_SURFACE_VOXEL)),
+    });
+
+    return { dynamicMaterial, staticMaterial, mrtNode };
   }
 
   private buildComputeAndCompositePipelines(): void {
     this.disposeComputeAndCompositePipelines();
     const ctx = this.getPassContext();
     const totalProbes = this.cacheGrid.dims[0] * this.cacheGrid.dims[1] * this.cacheGrid.dims[2];
-    const quarterProbes = Math.ceil(totalProbes / 4);
 
     this.computeProbeMasksA = createProbeMaskComputeFn(
       ctx,
@@ -1491,47 +1575,120 @@ export class LumenGiPipeline {
       totalProbes,
     )().compute(totalProbes, [64]);
 
-    this.computeCacheAtoB = createWorldCacheComputeFn(
-      ctx,
-      this.cacheReadANode,
-      this.cacheWriteBNode,
-      totalProbes,
-    )().compute(quarterProbes, [64]);
+    this.computeCacheAtoB = computeKernel(
+      createWorldCacheComputeFn(ctx, this.cacheReadANode, this.cacheWriteBNode)(),
+      [4, 4, 4],
+    );
+    this.computeCacheBtoA = computeKernel(
+      createWorldCacheComputeFn(ctx, this.cacheReadBNode, this.cacheWriteANode)(),
+      [4, 4, 4],
+    );
 
-    this.computeCacheBtoA = createWorldCacheComputeFn(
-      ctx,
-      this.cacheReadBNode,
-      this.cacheWriteANode,
-      totalProbes,
-    )().compute(quarterProbes, [64]);
+    this.computeGuideWriteA = computeKernel(
+      createGuideHistoryComputeFn(ctx, this.guideA)(),
+      [8, 8, 1],
+    );
+    this.computeGuideWriteB = computeKernel(
+      createGuideHistoryComputeFn(ctx, this.guideB)(),
+      [8, 8, 1],
+    );
+    this.computeGuideWriteA.dispatchSize = this.giDispatch2D;
+    this.computeGuideWriteB.dispatchSize = this.giDispatch2D;
 
     const screenGi = (
       cacheReadNode: StorageBufferNode<'vec4'>,
+      curGuide: GuideTexturePair,
+      prevGuide: GuideTexturePair,
       history: GiTextureSet,
       write: GiTextureSet,
-    ) => computeKernel(createScreenGiComputeFn(ctx, cacheReadNode, history, write)(), [8, 8, 1]);
-    this.computeScreenGiAtoBFromA = screenGi(this.cacheReadANode, this.giHistoryA, this.giHistoryB);
-    this.computeScreenGiAtoBFromB = screenGi(this.cacheReadBNode, this.giHistoryA, this.giHistoryB);
-    this.computeScreenGiBtoAFromA = screenGi(this.cacheReadANode, this.giHistoryB, this.giHistoryA);
-    this.computeScreenGiBtoAFromB = screenGi(this.cacheReadBNode, this.giHistoryB, this.giHistoryA);
+    ) => {
+      const node = computeKernel(
+        createScreenGiComputeFn(ctx, cacheReadNode, curGuide, prevGuide, history, write)(),
+        [8, 8, 1],
+      );
+      node.dispatchSize = this.giDispatch2D;
+      return node;
+    };
+    // wroteB = true (guideIndex = 1): curGuide = guideB, prevGuide = guideA, giHistoryA -> giHistoryB
+    this.computeScreenGiAtoBFromA = screenGi(
+      this.cacheReadANode,
+      this.guideB,
+      this.guideA,
+      this.giHistoryA,
+      this.giHistoryB,
+    );
+    this.computeScreenGiAtoBFromB = screenGi(
+      this.cacheReadBNode,
+      this.guideB,
+      this.guideA,
+      this.giHistoryA,
+      this.giHistoryB,
+    );
+    // wroteB = false (guideIndex = 0): curGuide = guideA, prevGuide = guideB, giHistoryB -> giHistoryA
+    this.computeScreenGiBtoAFromA = screenGi(
+      this.cacheReadANode,
+      this.guideA,
+      this.guideB,
+      this.giHistoryB,
+      this.giHistoryA,
+    );
+    this.computeScreenGiBtoAFromB = screenGi(
+      this.cacheReadBNode,
+      this.guideA,
+      this.guideB,
+      this.giHistoryB,
+      this.giHistoryA,
+    );
+    this.screenGiBatches = [
+      [this.computeGuideWriteA, this.computeScreenGiBtoAFromA],
+      [this.computeGuideWriteB, this.computeScreenGiAtoBFromA],
+      [this.computeGuideWriteA, this.computeScreenGiBtoAFromB],
+      [this.computeGuideWriteB, this.computeScreenGiAtoBFromB],
+    ];
 
-    this.computeGuideHistory = computeKernel(createGuideHistoryComputeFn(ctx)(), [8, 8, 1]);
-
-    // Multi-pass SVGF Ā-Trous Wavelet Spatial Denoiser (2D 8x8 workgroups; always ends in `atrousPing`)
-    const atrous = (input: GiTextureSet, output: GiTextureSet, step: number, fromHistory = false) =>
-      computeKernel(createAtrousComputeFn(ctx, input, output, step, fromHistory)(), [8, 8, 1]);
+    // Multi-pass SVGF Ā-Trous Wavelet Spatial Denoiser (batched into 1 compute pass; always ends in `atrousPing`)
     const { atrousPing: ping, atrousPong: pong } = this;
-    this.computeAtrous1ToPingFromB = atrous(this.giHistoryB, ping, 1, true);
-    this.computeAtrous1ToPingFromA = atrous(this.giHistoryA, ping, 1, true);
-    this.computeAtrous1ToPongFromB = atrous(this.giHistoryB, pong, 1, true);
-    this.computeAtrous1ToPongFromA = atrous(this.giHistoryA, pong, 1, true);
-    this.computeAtrous2PingToPong = atrous(ping, pong, 2);
-    this.computeAtrous2PongToPing = atrous(pong, ping, 2);
-    this.computeAtrous4PongToPing = atrous(pong, ping, 4);
-    this.computeAtrous4PingToPong = atrous(ping, pong, 4);
-    this.computeAtrous8PongToPing = atrous(pong, ping, 8);
-    this.computeAtrous8PingToPong = atrous(ping, pong, 8);
-    this.computeAtrous16PongToPing = atrous(pong, ping, 16);
+    this.atrousComputeNodes = [];
+    this.atrousBatches4 = [];
+    this.atrousBatches5 = [];
+    for (const [curGuide, giHist] of [
+      [this.guideA, this.giHistoryA],
+      [this.guideB, this.giHistoryB],
+    ] as const) {
+      const atrous = (
+        input: GiTextureSet,
+        output: GiTextureSet,
+        step: number,
+        fromHistory = false,
+        isLastPass = false,
+      ) => {
+        const node = computeKernel(
+          createAtrousComputeFn(ctx, curGuide, input, output, step, fromHistory, isLastPass)(),
+          [8, 8, 1],
+        );
+        node.dispatchSize = this.giDispatch2D;
+        this.atrousComputeNodes.push(node);
+        return node;
+      };
+      const a1ToPong = atrous(giHist, pong, 1, true, false);
+      const a2PongToPing = atrous(pong, ping, 2, false, false);
+      const a4PingToPong = atrous(ping, pong, 4, false, false);
+      const a8PongToPingLast = atrous(pong, ping, 8, false, true);
+      this.atrousBatches4.push([a1ToPong, a2PongToPing, a4PingToPong, a8PongToPingLast]);
+
+      const a1ToPing = atrous(giHist, ping, 1, true, false);
+      const a2PingToPong = atrous(ping, pong, 2, false, false);
+      const a4PongToPing = atrous(pong, ping, 4, false, false);
+      const a8PingToPong = atrous(ping, pong, 8, false, false);
+      const a16PongToPingLast = atrous(pong, ping, 16, false, true);
+      this.atrousBatches5.push([
+        a1ToPing,
+        a2PingToPong,
+        a4PongToPing,
+        a8PingToPong,
+        a16PongToPingLast,
+      ]);
+    }
 
     const reflection = (cacheReadNode: StorageBufferNode<'vec4'>, glossyPass: boolean) =>
       computeKernel(
@@ -1565,8 +1722,8 @@ export class LumenGiPipeline {
     const ctx = this.getPassContext();
     const tilesX = Math.ceil(this.width / MESH_AO_TILE_PX);
     const tilesY = Math.ceil(this.height / MESH_AO_TILE_PX);
-    // The mask ends up in `mask`; `maskSpread` holds it between the two passes that spread it
-    const mask = this.createMeshAoStorageTex(tilesX, tilesY);
+    // The dilated mask ends up in `this.meshAoMaskTex` (read by trace, blur, and composite)
+    const mask = this.meshAoMaskTex;
     const maskSpread = this.createMeshAoStorageTex(tilesX, tilesY);
     const traced = this.createGiStorageTex(this.width, this.height);
     const kernel = (fn: ReturnType<typeof createMeshAoTileComputeFn>) =>
@@ -1589,7 +1746,7 @@ export class LumenGiPipeline {
     for (const pass of maskPasses) pass.dispatchSize = tileDispatch;
     for (const pass of screenPasses) pass.dispatchSize = this.screenDispatch2D;
     this.meshAo = {
-      textures: [mask, maskSpread, traced],
+      textures: [maskSpread, traced],
       passes: [...maskPasses, ...screenPasses],
     };
   }
@@ -1639,6 +1796,10 @@ export class LumenGiPipeline {
         createReflectionComputeFn(ctx, cacheReadNode, this.reflectionTex, true)(),
         [8, 8, 1],
       );
+    const filter = computeKernel(
+      createReflectionFilterComputeFn(ctx, this.reflectionTex, filtered)(),
+      [8, 8, 1],
+    );
     const temporal = (history: ReflectionHistory, write: ReflectionHistory) =>
       computeKernel(createReflectionTemporalComputeFn(ctx, filtered, history, write)(), [8, 8, 1]);
     const postBlur = (history: ReflectionHistory) =>
@@ -1648,15 +1809,11 @@ export class LumenGiPipeline {
     this.uniforms.uGlossyFrame.value = 0;
     const traceFromA = trace(this.cacheReadANode);
     const traceFromB = trace(this.cacheReadBNode);
-    const filter = computeKernel(
-      createReflectionFilterComputeFn(ctx, this.reflectionTex, filtered)(),
-      [8, 8, 1],
-    );
     const temporalAtoB = temporal(historyA, historyB);
     const temporalBtoA = temporal(historyB, historyA);
     const postBlurFromA = postBlur(historyA);
     const postBlurFromB = postBlur(historyB);
-    // One glossy ray per 2x2 block: one block per thread, like the half-resolution GI
+
     traceFromA.dispatchSize = this.glossyDispatch2D;
     traceFromB.dispatchSize = this.glossyDispatch2D;
     for (const node of [filter, temporalAtoB, temporalBtoA, postBlurFromA, postBlurFromB]) {
@@ -1667,7 +1824,6 @@ export class LumenGiPipeline {
       [this.computeReflectionFromA!, traceFromA],
       [this.computeReflectionFromB!, traceFromB],
     ] as const) {
-      // Ping-pong 0 reads history A and writes B, which the post-blur then reads
       batches.push([mirror, glossy, filter, temporalAtoB, postBlurFromB]);
       batches.push([mirror, glossy, filter, temporalBtoA, postBlurFromA]);
     }

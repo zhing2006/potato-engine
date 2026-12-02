@@ -25,27 +25,14 @@ export interface MergedCuboid extends BrickCuboid {
   massKg: number;
 }
 
-const VOXEL_VOLUME_M3 = VOXEL_SIZE_METERS * VOXEL_SIZE_METERS * VOXEL_SIZE_METERS; // 0.001 m^3
+const VOXEL_VOLUME_M3 = VOXEL_SIZE_METERS * VOXEL_SIZE_METERS * VOXEL_SIZE_METERS;
 const DEFAULT_VOXEL_MASS_KG = 1800 * VOXEL_VOLUME_M3;
 
-// Reusable 512-byte scratch grid for synchronous non-mutating brick occupancy merges
 const brickMergeScratch = new Uint8Array(BRICK_VOXEL_COUNT);
 
-// Cell grid of `mergeSolidCuboids`, reused between calls. Merging consumes every cell it reads, so the grid is
-// all zero again whenever a call returns and never needs clearing.
 let cellMassScratch = new Float32Array(0);
-
-function buildVoxelMassLut(registry: MaterialRegistry): Float32Array {
-  const lut = new Float32Array(Math.max(16, registry.getMaxId() + 1));
-  lut.fill(DEFAULT_VOXEL_MASS_KG);
-  lut[AIR_MATERIAL_ID] = 0;
-  for (const mat of registry.getAll()) {
-    if (mat.id !== AIR_MATERIAL_ID) {
-      lut[mat.id] = mat.density * VOXEL_VOLUME_M3;
-    }
-  }
-  return lut;
-}
+let rowMinXScratch = new Int32Array(0);
+let rowMaxXScratch = new Int32Array(0);
 
 /**
  * 3D Greedy Occupancy Merger for a single 8x8x8 static brick (`localIdx = x | (y << 3) | (z << 6)`).
@@ -143,18 +130,25 @@ export function mergeSolidCuboids(
   const ny = Math.ceil(volume.sizeY / step);
   const nz = Math.ceil(volume.sizeZ / step);
   const nxy = nx * ny;
+  const nyz = ny * nz;
 
-  const massLut = buildVoxelMassLut(registry);
+  const massLut = registry.getCpuTables().voxelMassKg;
   const lutLen = massLut.length;
 
-  // Store mass (kg) per cell; 0 means empty or already consumed
   if (cellMassScratch.length < nxy * nz) cellMassScratch = new Float32Array(nxy * nz);
+  if (rowMinXScratch.length < nyz) {
+    rowMinXScratch = new Int32Array(nyz);
+    rowMaxXScratch = new Int32Array(nyz);
+  }
   const cellMass = cellMassScratch;
+  const rowMinX = rowMinXScratch;
+  const rowMaxX = rowMaxXScratch;
+  rowMinX.fill(nx, 0, nyz);
+  rowMaxX.fill(-1, 0, nyz);
+
   let hasAny = false;
-  let minCX = nx;
   let minCY = ny;
   let minCZ = nz;
-  let maxCX = -1;
   let maxCY = -1;
   let maxCZ = -1;
 
@@ -181,20 +175,23 @@ export function mergeSolidCuboids(
             const matMass = matId < lutLen ? massLut[matId] : DEFAULT_VOXEL_MASS_KG;
             if (matMass <= 0) continue;
             hasAny = true;
-            if (vxBase < minCX) minCX = vxBase;
             if (vyBase < minCY) minCY = vyBase;
             if (vzBase < minCZ) minCZ = vzBase;
-            if (vxBase + 7 > maxCX) maxCX = vxBase + 7;
             if (vyBase + 7 > maxCY) maxCY = vyBase + 7;
             if (vzBase + 7 > maxCZ) maxCZ = vzBase + 7;
 
+            const vxEnd = vxBase + 7;
             for (let lz = 0; lz < BRICK_SIZE; lz++) {
-              const zOff = (vzBase + lz) * nxy;
+              const vz = vzBase + lz;
+              const zOff = vz * nxy;
+              const rZ = vz * ny;
               for (let ly = 0; ly < BRICK_SIZE; ly++) {
-                const rowOff = zOff + (vyBase + ly) * nx + vxBase;
-                for (let lx = 0; lx < BRICK_SIZE; lx++) {
-                  cellMass[rowOff + lx] = matMass;
-                }
+                const vy = vyBase + ly;
+                const rowIdx = rZ + vy;
+                if (vxBase < rowMinX[rowIdx]) rowMinX[rowIdx] = vxBase;
+                if (vxEnd > rowMaxX[rowIdx]) rowMaxX[rowIdx] = vxEnd;
+                const rowOff = zOff + vy * nx + vxBase;
+                cellMass.fill(matMass, rowOff, rowOff + BRICK_SIZE);
               }
             }
           } else {
@@ -202,23 +199,33 @@ export function mergeSolidCuboids(
             for (let lz = 0; lz < BRICK_SIZE; lz++) {
               const vz = vzBase + lz;
               const zOff = vz * nxy;
+              const rZ = vz * ny;
               const lzShift = lz << 6;
               for (let ly = 0; ly < BRICK_SIZE; ly++) {
                 const vy = vyBase + ly;
+                const rowIdx = rZ + vy;
                 const rowOff = zOff + vy * nx + vxBase;
                 const lyzShift = lzShift | (ly << 3);
+                let rMin = rowMinX[rowIdx];
+                let rMax = rowMaxX[rowIdx];
+                let rowHit = false;
                 for (let lx = 0; lx < BRICK_SIZE; lx++) {
                   const matId = pool16[slotBase + (lyzShift | lx)];
                   if (matId === AIR_MATERIAL_ID) continue;
                   const matMass = matId < lutLen ? massLut[matId] : DEFAULT_VOXEL_MASS_KG;
                   cellMass[rowOff + lx] = matMass;
-                  hasAny = true;
                   const vx = vxBase + lx;
-                  if (vx < minCX) minCX = vx;
+                  if (vx < rMin) rMin = vx;
+                  if (vx > rMax) rMax = vx;
+                  rowHit = true;
+                }
+                if (rowHit) {
+                  hasAny = true;
+                  rowMinX[rowIdx] = rMin;
+                  rowMaxX[rowIdx] = rMax;
                   if (vy < minCY) minCY = vy;
-                  if (vz < minCZ) minCZ = vz;
-                  if (vx > maxCX) maxCX = vx;
                   if (vy > maxCY) maxCY = vy;
+                  if (vz < minCZ) minCZ = vz;
                   if (vz > maxCZ) maxCZ = vz;
                 }
               }
@@ -230,7 +237,9 @@ export function mergeSolidCuboids(
   } else {
     const cursor = volume.createReadCursor();
     for (let cz = 0; cz < nz; cz++) {
+      const rZ = cz * ny;
       for (let cy = 0; cy < ny; cy++) {
+        const rowIdx = rZ + cy;
         for (let cx = 0; cx < nx; cx++) {
           let mass = 0;
           for (let dz = 0; dz < step; dz++) {
@@ -252,10 +261,10 @@ export function mergeSolidCuboids(
           if (mass > 0) {
             cellMass[cx + nx * (cy + ny * cz)] = mass;
             hasAny = true;
-            if (cx < minCX) minCX = cx;
+            if (cx < rowMinX[rowIdx]) rowMinX[rowIdx] = cx;
+            if (cx > rowMaxX[rowIdx]) rowMaxX[rowIdx] = cx;
             if (cy < minCY) minCY = cy;
             if (cz < minCZ) minCZ = cz;
-            if (cx > maxCX) maxCX = cx;
             if (cy > maxCY) maxCY = cy;
             if (cz > maxCZ) maxCZ = cz;
           }
@@ -268,27 +277,34 @@ export function mergeSolidCuboids(
 
   const cuboids: MergedCuboid[] = [];
   const cellMeters = step * VOXEL_SIZE_METERS;
-  const endX = maxCX + 1;
   const endY = maxCY + 1;
   const endZ = maxCZ + 1;
 
   for (let z = minCZ; z < endZ; z++) {
     const zOff = z * nxy;
+    const rZ = z * ny;
     for (let y = minCY; y < endY; y++) {
+      const rowIdx = rZ + y;
+      const rMax = rowMaxX[rowIdx];
+      if (rMax < 0) continue;
+      const rEndX = rMax + 1;
       const yzOff = zOff + y * nx;
-      for (let x = minCX; x < endX; ) {
+
+      for (let x = rowMinX[rowIdx]; x < rEndX; ) {
         if (cellMass[yzOff + x] <= 0) {
           x++;
           continue;
         }
 
         let wx = 1;
-        while (x + wx < endX && cellMass[yzOff + x + wx] > 0) {
+        while (x + wx < rEndX && cellMass[yzOff + x + wx] > 0) {
           wx++;
         }
 
         let wy = 1;
         expandY: while (y + wy < endY) {
+          const nextRowIdx = rZ + y + wy;
+          if (x < rowMinX[nextRowIdx] || x + wx - 1 > rowMaxX[nextRowIdx]) break;
           const rowOff = zOff + (y + wy) * nx + x;
           for (let ix = 0; ix < wx; ix++) {
             if (cellMass[rowOff + ix] <= 0) break expandY;
@@ -299,7 +315,10 @@ export function mergeSolidCuboids(
         let wz = 1;
         expandZ: while (z + wz < endZ) {
           const sliceOff = (z + wz) * nxy;
+          const nextRZ = (z + wz) * ny;
           for (let iy = 0; iy < wy; iy++) {
+            const nextRowIdx = nextRZ + y + iy;
+            if (x < rowMinX[nextRowIdx] || x + wx - 1 > rowMaxX[nextRowIdx]) break expandZ;
             const rowOff = sliceOff + (y + iy) * nx + x;
             for (let ix = 0; ix < wx; ix++) {
               if (cellMass[rowOff + ix] <= 0) break expandZ;

@@ -1,4 +1,12 @@
-import { AIR_MATERIAL_ID, INV_VOXEL_SIZE } from '../constants.ts';
+import {
+  AIR_MATERIAL_ID,
+  BRICK_MASK,
+  BRICK_SHIFT,
+  BRICK_VOXEL_COUNT,
+  CELL_EMPTY,
+  CELL_SOLID,
+  INV_VOXEL_SIZE,
+} from '../constants.ts';
 import type { MaterialRegistry } from '../materials/material-registry.ts';
 import type { VoxelVolume } from '../voxel/voxel-volume.ts';
 import {
@@ -27,6 +35,28 @@ export interface CarveResult {
 
 /** Maximum number of carved voxels returned as ejected rubble chips per carve. */
 const MAX_REMOVED_SAMPLES = 64;
+
+// Module-level reusable typed scratch arrays for crust candidates (synchronous, non-reentrant)
+let crustCap = 1024;
+let crustXs = new Int32Array(crustCap);
+let crustYs = new Int32Array(crustCap);
+let crustZs = new Int32Array(crustCap);
+let crustMats = new Uint16Array(crustCap);
+
+function growCrustScratch(): void {
+  crustCap *= 2;
+  const growI32 = (old: Int32Array) => {
+    const next = new Int32Array(crustCap);
+    next.set(old);
+    return next;
+  };
+  crustXs = growI32(crustXs);
+  crustYs = growI32(crustYs);
+  crustZs = growI32(crustZs);
+  const nextMats = new Uint16Array(crustCap);
+  nextMats.set(crustMats);
+  crustMats = nextMats;
+}
 
 /** Deterministic uniform index in [0, candidateCount) for reservoir sampling, keyed by voxel coordinates. */
 function reservoirSlot(x: number, y: number, z: number, candidateCount: number): number {
@@ -83,6 +113,9 @@ function carveSphereUnbatched(
   const cz = centerMetersZ * INV_VOXEL_SIZE;
   const rVox = Math.max(0.6, radiusMeters * INV_VOXEL_SIZE);
   const outerVox = exposeCrust ? rVox + 1.15 : rVox;
+  const rVox2 = rVox * rVox;
+  const invRVox2 = 1 / rVox2;
+  const outerVox2 = outerVox * outerVox;
 
   const x0 = Math.max(0, Math.floor(cx - outerVox));
   const y0 = Math.max(0, Math.floor(cy - outerVox));
@@ -90,6 +123,16 @@ function carveSphereUnbatched(
   const x1 = Math.min(volume.sizeX - 1, Math.ceil(cx + outerVox));
   const y1 = Math.min(volume.sizeY - 1, Math.ceil(cy + outerVox));
   const z1 = Math.min(volume.sizeZ - 1, Math.ceil(cz + outerVox));
+
+  const tables = registry.getCpuTables();
+  const destructibleLut = tables.destructible;
+  const durabilityLut = tables.durability;
+  const damagedLut = tables.damagedMaterialId;
+  const lutLen = destructibleLut.length;
+
+  const indirection = volume.indirection;
+  const bricksX = volume.bricksX;
+  const bricksY = volume.bricksY;
 
   let carvedCount = 0;
   let bMinX = Number.POSITIVE_INFINITY;
@@ -101,28 +144,59 @@ function carveSphereUnbatched(
 
   const removedSamples: MicroDebrisPiece[] = [];
   let chipCandidates = 0;
-  const crustCandidates: Array<[number, number, number, number]> = [];
+  let crustLen = 0;
 
   for (let z = z0; z <= z1; z++) {
     const dz = z + 0.5 - cz;
+    const dz2 = dz * dz;
+    if (dz2 > outerVox2) continue;
+    const bz = z >>> BRICK_SHIFT;
+    const lzShift = (z & BRICK_MASK) << 6;
+
     for (let y = y0; y <= y1; y++) {
       const dy = y + 0.5 - cy;
-      const dyz2 = dy * dy + dz * dz;
-      for (let x = x0; x <= x1; x++) {
-        const dx = x + 0.5 - cx;
-        const dist = Math.sqrt(dx * dx + dyz2);
-        if (dist > outerVox) continue;
+      const dyz2 = dy * dy + dz2;
+      if (dyz2 > outerVox2) continue;
 
-        const matId = volume.getVoxel(x, y, z);
+      const by = y >>> BRICK_SHIFT;
+      const bRowBase = bricksX * (by + bricksY * bz);
+      const lyzShift = lzShift | ((y & BRICK_MASK) << 3);
+
+      // Clip X range tightly to the chord of `outerVox2 - dyz2`
+      const halfSpanX = Math.sqrt(outerVox2 - dyz2);
+      const rx0 = Math.max(x0, Math.ceil(cx - halfSpanX - 0.5));
+      const rx1 = Math.min(x1, Math.floor(cx + halfSpanX - 0.5));
+
+      for (let x = rx0; x <= rx1; x++) {
+        const bx = x >>> BRICK_SHIFT;
+        const entry = indirection[bRowBase + bx];
+        if (entry === CELL_EMPTY) {
+          x = (bx << BRICK_SHIFT) + BRICK_MASK;
+          continue;
+        }
+
+        const kind = entry >>> 30;
+        const matId =
+          kind === CELL_SOLID
+            ? entry & 0x3fffffff
+            : volume.brickPool16[
+                (entry & 0x3fffffff) * BRICK_VOXEL_COUNT + (lyzShift | (x & BRICK_MASK))
+              ];
         if (matId === AIR_MATERIAL_ID) continue;
 
-        const matDef = registry.get(matId);
-        if (matDef?.destructible === false) continue;
-        const durability = matDef?.durability ?? 50;
+        const isDestructible =
+          matId < lutLen ? destructibleLut[matId] !== 0 : registry.isDestructible(matId);
+        if (!isDestructible) continue;
 
-        if (dist <= rVox) {
-          const normDist = dist / rVox;
-          const effectivePower = power * (1 - normDist * normDist * 0.65);
+        const dx = x + 0.5 - cx;
+        const d2 = dx * dx + dyz2;
+        if (d2 > outerVox2) continue;
+
+        const durability =
+          matId < lutLen ? durabilityLut[matId] : (registry.get(matId)?.durability ?? 50);
+
+        if (d2 <= rVox2) {
+          const effectivePower = power * (1 - d2 * invRVox2 * 0.65);
           if (effectivePower >= durability * 0.45) {
             volume.setVoxel(x, y, z, AIR_MATERIAL_ID);
             carvedCount++;
@@ -133,9 +207,6 @@ function carveSphereUnbatched(
             if (y > bMaxY) bMaxY = y;
             if (z > bMaxZ) bMaxZ = z;
 
-            // Every third carved voxel (coordinate hash) is a chip candidate. Reservoir sampling keeps each
-            // candidate equally likely once the cap is reached, so the chips cover the whole crater instead of
-            // the side the scan visits first (which would bias the spray toward -z).
             if (((x * 73856093) ^ (y * 19349663) ^ (z * 83492791)) % 3 === 0) {
               chipCandidates++;
               const slot =
@@ -150,8 +221,17 @@ function carveSphereUnbatched(
           }
         }
 
-        if (exposeCrust && matDef?.damagedMaterialId !== undefined) {
-          crustCandidates.push([x, y, z, matDef.damagedMaterialId]);
+        if (exposeCrust) {
+          const damagedMatId =
+            matId < lutLen ? damagedLut[matId] : (registry.get(matId)?.damagedMaterialId ?? -1);
+          if (damagedMatId >= 0) {
+            if (crustLen === crustCap) growCrustScratch();
+            crustXs[crustLen] = x;
+            crustYs[crustLen] = y;
+            crustZs[crustLen] = z;
+            crustMats[crustLen] = damagedMatId;
+            crustLen++;
+          }
         }
       }
     }
@@ -167,18 +247,40 @@ function carveSphereUnbatched(
     };
   }
 
-  // Only convert crust voxels that now actually border newly exposed air!
-  for (const [x, y, z, damagedMatId] of crustCandidates) {
-    if (volume.getVoxel(x, y, z) === AIR_MATERIAL_ID) continue;
-    const touchesAir =
-      volume.getVoxel(x + 1, y, z) === AIR_MATERIAL_ID ||
-      volume.getVoxel(x - 1, y, z) === AIR_MATERIAL_ID ||
-      volume.getVoxel(x, y + 1, z) === AIR_MATERIAL_ID ||
-      volume.getVoxel(x, y - 1, z) === AIR_MATERIAL_ID ||
-      volume.getVoxel(x, y, z + 1) === AIR_MATERIAL_ID ||
-      volume.getVoxel(x, y, z - 1) === AIR_MATERIAL_ID;
-    if (touchesAir) {
-      volume.setVoxel(x, y, z, damagedMatId);
+  // Convert surviving crust voxels that now border newly exposed air (re-read live pool16 on each test
+  // because `setVoxel` may split a neighbor's CELL_SOLID brick or grow `brickPool16` during this loop)
+  if (crustLen > 0) {
+    const sx = volume.sizeX;
+    const sy = volume.sizeY;
+    const sz = volume.sizeZ;
+    const isAir = (nx: number, ny: number, nz: number): boolean => {
+      if (nx < 0 || ny < 0 || nz < 0 || nx >= sx || ny >= sy || nz >= sz) return true;
+      const entry =
+        indirection[
+          (nx >>> BRICK_SHIFT) + bricksX * ((ny >>> BRICK_SHIFT) + bricksY * (nz >>> BRICK_SHIFT))
+        ];
+      if (entry === CELL_EMPTY) return true;
+      if (entry >>> 30 === CELL_SOLID) return (entry & 0x3fffffff) === AIR_MATERIAL_ID;
+      const localIdx = (nx & BRICK_MASK) | ((ny & BRICK_MASK) << 3) | ((nz & BRICK_MASK) << 6);
+      return (
+        volume.brickPool16[(entry & 0x3fffffff) * BRICK_VOXEL_COUNT + localIdx] === AIR_MATERIAL_ID
+      );
+    };
+
+    for (let i = 0; i < crustLen; i++) {
+      const x = crustXs[i];
+      const y = crustYs[i];
+      const z = crustZs[i];
+      if (
+        isAir(x + 1, y, z) ||
+        isAir(x - 1, y, z) ||
+        isAir(x, y + 1, z) ||
+        isAir(x, y - 1, z) ||
+        isAir(x, y, z + 1) ||
+        isAir(x, y, z - 1)
+      ) {
+        volume.setVoxel(x, y, z, crustMats[i]);
+      }
     }
   }
 
@@ -188,8 +290,11 @@ function carveSphereUnbatched(
   if (checkConn) {
     const customAnchor = options.isAnchoredMaterial;
     const isAnchoredMaterial = customAnchor
-      ? (matId: number) => !registry.isDestructible(matId) || customAnchor(matId)
-      : (matId: number) => !registry.isDestructible(matId);
+      ? (matId: number) =>
+          !(matId < lutLen ? destructibleLut[matId] !== 0 : registry.isDestructible(matId)) ||
+          customAnchor(matId)
+      : (matId: number) =>
+          !(matId < lutLen ? destructibleLut[matId] !== 0 : registry.isDestructible(matId));
     const split = extractDisconnectedIslands(volume, bMinX, bMinY, bMinZ, bMaxX, bMaxY, bMaxZ, {
       ...options,
       isAnchoredMaterial,

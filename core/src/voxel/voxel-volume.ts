@@ -41,6 +41,45 @@ export interface DirtyVolumeState {
   brickPoolResized: boolean;
 }
 
+/**
+ * Collects where a `VoxelVolume` changed since it was last read (see `VoxelVolume.trackEdits`). Independent of
+ * the dirty state the renderer's GPU sync consumes, so any number of readers can follow the same volume.
+ */
+export class VoxelEditTracker {
+  private minBX = 0x7fffffff;
+  private minBY = 0x7fffffff;
+  private minBZ = 0x7fffffff;
+  private maxBX = -1;
+  private maxBY = -1;
+  private maxBZ = -1;
+
+  /** Inclusive brick bounds `[minBX, minBY, minBZ, maxBX, maxBY, maxBZ]` of the changes since the last call. */
+  take(): [number, number, number, number, number, number] | null {
+    if (this.maxBX < this.minBX) return null;
+    const out: [number, number, number, number, number, number] = [
+      this.minBX,
+      this.minBY,
+      this.minBZ,
+      this.maxBX,
+      this.maxBY,
+      this.maxBZ,
+    ];
+    this.minBX = this.minBY = this.minBZ = 0x7fffffff;
+    this.maxBX = this.maxBY = this.maxBZ = -1;
+    return out;
+  }
+
+  /** @internal Called by the volume for each changed brick. */
+  note(bx: number, by: number, bz: number): void {
+    if (bx < this.minBX) this.minBX = bx;
+    if (by < this.minBY) this.minBY = by;
+    if (bz < this.minBZ) this.minBZ = bz;
+    if (bx > this.maxBX) this.maxBX = bx;
+    if (by > this.maxBY) this.maxBY = by;
+    if (bz > this.maxBZ) this.maxBZ = bz;
+  }
+}
+
 /** Brick-cached read-only cursor for local neighborhood traversals; valid until the volume is mutated. */
 export interface VoxelReadCursor {
   get(x: number, y: number, z: number): number;
@@ -93,6 +132,8 @@ export class VoxelVolume {
   private dirtyMaxBZ = -1;
   private readonly dirtyChunkMask: Uint8Array;
   private readonly dirtyChunkList: number[] = [];
+  private _editVersion = 0;
+  private readonly editTrackers: VoxelEditTracker[] = [];
   private poolResizedSinceSync = false;
   private batchActive = false;
   private batchTouchedBits: Uint32Array | null = null;
@@ -133,6 +174,23 @@ export class VoxelVolume {
     this.poolBuffer = new ArrayBuffer(this.brickCapacity * BRICK_VOXEL_COUNT * 2);
     this.brickPool16 = new Uint16Array(this.poolBuffer);
     this.brickPool32 = new Uint32Array(this.poolBuffer);
+  }
+
+  /** Goes up by one with every change to a voxel, so a reader can tell whether the volume changed. */
+  get editVersion(): number {
+    return this._editVersion;
+  }
+
+  /** Starts collecting where the volume changes, for a reader that looks every so often. */
+  trackEdits(): VoxelEditTracker {
+    const tracker = new VoxelEditTracker();
+    this.editTrackers.push(tracker);
+    return tracker;
+  }
+
+  untrackEdits(tracker: VoxelEditTracker): void {
+    const i = this.editTrackers.indexOf(tracker);
+    if (i >= 0) this.editTrackers.splice(i, 1);
   }
 
   get allocatedBrickSlots(): number {
@@ -189,6 +247,61 @@ export class VoxelVolume {
     const slot = decodeCellValue(entry);
     const localIdx = (x & BRICK_MASK) | ((y & BRICK_MASK) << 3) | ((z & BRICK_MASK) << 6);
     return this.brickPool16[slot * BRICK_VOXEL_COUNT + localIdx];
+  }
+
+  /**
+   * 1 for each voxel that is not air in the box of `nx * ny * nz` voxels from (`minX`, `minY`, `minZ`), x fastest;
+   * outside the volume counts as air. Goes brick by brick, so an empty brick costs nothing and a uniform one a
+   * fill per row: a large box of mostly air or solid ground reads in a fraction of the time per-voxel reads take.
+   */
+  readSolidMask(
+    minX: number,
+    minY: number,
+    minZ: number,
+    nx: number,
+    ny: number,
+    nz: number,
+  ): Uint8Array {
+    const out = new Uint8Array(nx * ny * nz);
+    const x0 = Math.max(0, minX);
+    const y0 = Math.max(0, minY);
+    const z0 = Math.max(0, minZ);
+    const x1 = Math.min(this.sizeX, minX + nx);
+    const y1 = Math.min(this.sizeY, minY + ny);
+    const z1 = Math.min(this.sizeZ, minZ + nz);
+    if (x0 >= x1 || y0 >= y1 || z0 >= z1) return out;
+    const pool = this.brickPool16;
+    for (let bz = z0 >>> BRICK_SHIFT; bz <= (z1 - 1) >>> BRICK_SHIFT; bz++) {
+      const zs = Math.max(z0, bz << BRICK_SHIFT);
+      const ze = Math.min(z1, (bz + 1) << BRICK_SHIFT);
+      for (let by = y0 >>> BRICK_SHIFT; by <= (y1 - 1) >>> BRICK_SHIFT; by++) {
+        const ys = Math.max(y0, by << BRICK_SHIFT);
+        const ye = Math.min(y1, (by + 1) << BRICK_SHIFT);
+        for (let bx = x0 >>> BRICK_SHIFT; bx <= (x1 - 1) >>> BRICK_SHIFT; bx++) {
+          const entry = this.indirection[this.brickIndex(bx, by, bz)];
+          if (entry === CELL_EMPTY) continue;
+          const xs = Math.max(x0, bx << BRICK_SHIFT);
+          const xe = Math.min(x1, (bx + 1) << BRICK_SHIFT);
+          const uniform = decodeCellKind(entry) === CELL_SOLID;
+          if (uniform && decodeCellValue(entry) === AIR_MATERIAL_ID) continue;
+          const base = uniform ? 0 : decodeCellValue(entry) * BRICK_VOXEL_COUNT;
+          for (let z = zs; z < ze; z++) {
+            for (let y = ys; y < ye; y++) {
+              const row = xs - minX + nx * (y - minY + ny * (z - minZ));
+              if (uniform) {
+                out.fill(1, row, row + (xe - xs));
+                continue;
+              }
+              const local = base + (((y & BRICK_MASK) << 3) | ((z & BRICK_MASK) << 6));
+              for (let x = xs; x < xe; x++) {
+                if (pool[local + (x & BRICK_MASK)] !== AIR_MATERIAL_ID) out[row + (x - xs)] = 1;
+              }
+            }
+          }
+        }
+      }
+    }
+    return out;
   }
 
   /**
@@ -301,6 +414,8 @@ export class VoxelVolume {
   }
 
   private markDirtyBrickBounds(bx: number, by: number, bz: number): void {
+    this._editVersion++;
+    for (const tracker of this.editTrackers) tracker.note(bx, by, bz);
     if (bx < this.dirtyMinBX) this.dirtyMinBX = bx;
     if (by < this.dirtyMinBY) this.dirtyMinBY = by;
     if (bz < this.dirtyMinBZ) this.dirtyMinBZ = bz;

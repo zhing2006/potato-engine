@@ -23,6 +23,12 @@ import { DYNAMIC_GI_OBB_VEC4_COUNT } from './gpu-voxel-buffer.ts';
 import type { LumenPassContext, ProbeCacheSampleConfig } from './lumen-types.ts';
 import type { VoxelSamplingHelpers } from './lumen-voxel-sampling.ts';
 
+/**
+ * How far from a ray's origin, in voxels, a run of glass may begin and still count as the glass the ray starts
+ * at (see `traceVisibilityRay`). The composite starts its ray 2cm in front of the pane's face.
+ */
+const NEAR_RUN_START_VOXELS = 1.5;
+
 export function createVisibilityTraceHelpers(
   ctx: LumenPassContext,
   sampling: VoxelSamplingHelpers,
@@ -39,6 +45,10 @@ export function createVisibilityTraceHelpers(
    * Lightweight visibility ray for sun shadows, local light shadows, and probe anchor checks.
    * Checks L1-resident `macroMask` first so air steps skip `indirection` loads completely,
    * jumps uniform glass bricks in 1 step, and culls dynamic bodies via `rayHitsDynamicUnion` + tight OBBs.
+   *
+   * With `nearRun`, `nearTransmittance` is what the glass the ray starts at lets through on its own: the
+   * unbroken run of see-through voxels that begins within `NEAR_RUN_START_VOXELS` of the origin, in the static
+   * world or in a dynamic body. Glass the ray crosses further on is left out of it.
    */
   const traceVisibilityRay = (
     originMeters: Node<'vec3'>,
@@ -46,9 +56,13 @@ export function createVisibilityTraceHelpers(
     maxDistMeters: Node<'float'>,
     maxSteps: number,
     tintOnly = false,
+    nearRun = false,
   ) => {
     const clear = uint(0).toVar();
     const opticalDepth = vec3(0.0).toVar();
+    // Of the run of glass the ray starts at: 0 before reaching it, 1 inside it, 2 past it
+    const nearState = uint(0).toVar();
+    const nearDepth = vec3(0.0).toVar();
 
     const ox = originMeters.x.mul(float(INV_VOXEL_SIZE));
     const oy = originMeters.y.mul(float(INV_VOXEL_SIZE));
@@ -237,6 +251,11 @@ export function createVisibilityTraceHelpers(
         .notEqual(uint(0));
 
       If(brickOccupied.not(), () => {
+        if (nearRun) {
+          If(nearState.equal(uint(1)), () => {
+            nearState.assign(uint(2));
+          });
+        }
         const isMacroEmpty = mBits.x.bitOr(mBits.y).equal(uint(0));
         const cMinXu = select(isMacroEmpty, mx.shiftLeft(uint(5)), bx.shiftLeft(uint(3)));
         const cMinYu = select(isMacroEmpty, my.shiftLeft(uint(5)), by.shiftLeft(uint(3)));
@@ -269,9 +288,23 @@ export function createVisibilityTraceHelpers(
             hitOpaque.assign(uint(1));
           }).Else(() => {
             const chord = max(min(min(tMaxX, tMaxY), min(tMaxZ, maxVoxT)).sub(t), float(0.0));
-            opticalDepth.addAssign(absorptionOf(mat).mul(chord));
+            const absorbed = absorptionOf(mat).mul(chord).toVar();
+            opticalDepth.addAssign(absorbed);
+            if (nearRun) {
+              If(nearState.equal(uint(0)), () => {
+                nearState.assign(select(t.lessThanEqual(NEAR_RUN_START_VOXELS), uint(1), uint(2)));
+              });
+              If(nearState.equal(uint(1)), () => {
+                nearDepth.addAssign(absorbed);
+              });
+            }
           });
         });
+        if (nearRun) {
+          If(mat.equal(uint(0)).and(nearState.equal(uint(1))), () => {
+            nearState.assign(uint(2));
+          });
+        }
 
         If(hitOpaque.equal(uint(1)), () => {
           Break();
@@ -426,6 +459,8 @@ export function createVisibilityTraceHelpers(
               floor(tExitVox.sub(tEntryVox).mul(1.8)).add(12.0),
             ).toInt();
             const reachedEnd = uint(0).toVar();
+            // As `nearState`, for this body's own glass
+            const bodyNearState = uint(0).toVar();
 
             Loop(dynSteps, () => {
               If(dt.greaterThan(tExitVox), () => {
@@ -534,6 +569,11 @@ export function createVisibilityTraceHelpers(
                 );
               };
 
+              if (nearRun) {
+                If(dEntry.equal(uint(0)).and(bodyNearState.equal(uint(1))), () => {
+                  bodyNearState.assign(uint(2));
+                });
+              }
               If(dEntry.equal(uint(0)), stepBrick8).Else(() => {
                 const dKind = dEntry.shiftRight(uint(30));
                 const dMat = uint(0).toVar();
@@ -562,8 +602,24 @@ export function createVisibilityTraceHelpers(
                     min(min(dtMaxX, dtMaxY), min(dtMaxZ, tExitVox)).sub(dt),
                     float(0.0),
                   );
-                  opticalDepth.addAssign(absorptionOf(dMat).mul(dChord));
+                  const dAbsorbed = absorptionOf(dMat).mul(dChord).toVar();
+                  opticalDepth.addAssign(dAbsorbed);
+                  if (nearRun) {
+                    If(bodyNearState.equal(uint(0)), () => {
+                      bodyNearState.assign(
+                        select(dt.lessThanEqual(NEAR_RUN_START_VOXELS), uint(1), uint(2)),
+                      );
+                    });
+                    If(bodyNearState.equal(uint(1)), () => {
+                      nearDepth.addAssign(dAbsorbed);
+                    });
+                  }
                 });
+                if (nearRun) {
+                  If(dMat.equal(uint(0)).and(bodyNearState.equal(uint(1))), () => {
+                    bodyNearState.assign(uint(2));
+                  });
+                }
 
                 If(dtMaxX.lessThan(dtMaxY).and(dtMaxX.lessThan(dtMaxZ)), () => {
                   dt.assign(dtMaxX);
@@ -595,7 +651,11 @@ export function createVisibilityTraceHelpers(
       });
     });
 
-    return { clear, transmittance: exp(opticalDepth.negate()) };
+    return {
+      clear,
+      transmittance: exp(opticalDepth.negate()),
+      nearTransmittance: exp(nearDepth.negate()),
+    };
   };
 
   /**

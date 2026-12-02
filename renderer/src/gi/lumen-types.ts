@@ -93,12 +93,30 @@ export interface LumenGiOptions {
    * `lumen-mesh-shadow.ts`). Off, the sun reaches through every mesh.
    */
   meshShadows?: boolean;
+  /**
+   * Whether the brightest parts of the frame glow into their surroundings (default true; see `lumen-bloom.ts`).
+   * Off, the blur targets shrink to one texel and its passes are skipped.
+   */
+  bloom?: boolean;
+  /**
+   * Whether the effect volumes are marched at half the frame's resolution (default false; see
+   * `vfx/volume-renderer.ts`).
+   */
+  volumeHalfResolution?: boolean;
+  /** Whether effect volumes that ask for it shadow themselves from the Sun (default true). */
+  volumeSelfShadow?: boolean;
 }
 
 /** The options a pipeline can switch while it runs (see `LumenGiPipeline.setRuntimeOptions`). */
 export type LumenGiRuntimeOptions = Pick<
   LumenGiOptions,
-  'giSmoothness' | 'glossyReflections' | 'meshOcclusion' | 'meshShadows'
+  | 'giSmoothness'
+  | 'glossyReflections'
+  | 'meshOcclusion'
+  | 'meshShadows'
+  | 'bloom'
+  | 'volumeHalfResolution'
+  | 'volumeSelfShadow'
 >;
 
 // 1D 3x3 Ā-Trous wavelet weights: [1/4, 1/2, 1/4]
@@ -172,6 +190,11 @@ export const REFLECTION_RAY_RANGE = 64;
 export const REFLECTION_SKY_DISTANCE = 1000;
 /** Reflectance at normal incidence of non-metals (glass, stone, paint). */
 export const DIELECTRIC_F0 = 0.04;
+/**
+ * Distance written for a pixel with nothing opaque in it (the sky) in the layers the composite hands the effect
+ * volumes; a half-float target holds nothing much larger.
+ */
+export const SCENE_LAYER_MAX_DISTANCE = 60000;
 /** Time between exposure meter readings; the eye's adaptation is far slower than this. */
 export const EXPOSURE_METER_INTERVAL_MS = 50;
 /** Shadow toe of the tone curve: at most this many stops on screen per stop of scene darkening. */
@@ -384,8 +407,13 @@ export function createLumenUniforms() {
     /** Angle one pixel subtends, for softening the edges of the Sun's and the Moon's discs. */
     uPixelAngle: uniform(0.0015),
     uMeterSkyWeight: uniform(0.3),
-    /** 1 when the composite writes linear HDR for the exposure meter, 0 when it tone maps to the output itself. */
-    uCompositeHdr: uniform(0),
+    /** Share of the blurred bright light added to the frame; 0 while bloom is off (see `lumen-bloom.ts`). */
+    uBloomIntensity: uniform(0),
+    /** Exposed luminance above which a pixel blooms, and the width of the soft transition below it. */
+    uBloomThreshold: uniform(4.0),
+    uBloomKnee: uniform(2.0),
+    /** Share of each coarser blur level blended into the next finer one. */
+    uBloomRadius: uniform(0.6),
     uFgAnchor: uniform(new Vector3()),
     uScanActive: uniform(0.0),
     uScanOrigin: uniform(new Vector3()),
@@ -434,7 +462,16 @@ export interface LumenPassContext extends LumenUniforms {
   readonly cacheGrid: WorldCacheGridSpec;
   readonly gbuffer: RenderTarget;
   readonly glassTarget: RenderTarget;
+  /** The lit frame in linear HDR, before exposure: what the meter, the bloom and the present pass read. */
   readonly hdrTarget: RenderTarget;
+  /** The blurred bright parts of the frame, already exposed (see `lumen-bloom.ts`). */
+  readonly bloomTexture: Texture;
+  /**
+   * What the composite draws into on frames with effect volumes: the lit frame (`output`), the reflection of
+   * the nearest glass with its distance in a (`glassReflection`), and what that glass lets through with the
+   * distance of the opaque surface in a (`glassTransmittance`).
+   */
+  readonly sceneLayersTarget: RenderTarget;
   readonly guideA: GuideTexturePair;
   readonly guideB: GuideTexturePair;
   readonly reflectionTex: StorageTexture;

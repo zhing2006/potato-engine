@@ -261,9 +261,11 @@ export function createForegroundProbeSampleComputeFn(
     // 140m / 0.1m * sqrt(3) ~= 2425 worst-case 3D DDA steps; guarantees a 1-thread foreground sun ray
     // grazing along mixed-brick walls never runs out of steps and falsely snaps the viewmodel into shadow.
     const sunVis = traceVisibilityRay(sunOrigin, ctx.uSunDir, sunMaxDist, 2432);
+    // The same sunlight a surface of the scene gets: the foreground goes through the scene's exposure and tone
+    // curve, so an object held up looks like one of the same colour standing in the world
     const directSun = select(
       sunVis.clear.equal(uint(1)),
-      ctx.uSunColor.mul(sunVis.transmittance).mul(0.48),
+      ctx.uSunColor.mul(sunVis.transmittance),
       vec3(0.0),
     );
     targetWriteNode.element(uint(1)).assign(vec4(directSun, float(1.0)));

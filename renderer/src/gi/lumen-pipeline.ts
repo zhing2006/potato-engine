@@ -27,6 +27,7 @@ import {
   Frustum,
   HalfFloatType,
   type InstancedMesh,
+  LinearFilter,
   LinearMipmapLinearFilter,
   Matrix4,
   MeshBasicNodeMaterial,
@@ -56,7 +57,9 @@ import {
   reduceExposureMeter,
   stepExposure,
 } from '../sky/auto-exposure.ts';
+import { VolumeRenderer } from '../vfx/volume-renderer.ts';
 import type { GpuVoxelBufferSync } from './gpu-voxel-buffer.ts';
+import { BloomChain, type BloomParams, DEFAULT_BLOOM_PARAMS } from './lumen-bloom.ts';
 import {
   createCompositeQuad,
   createMeterQuad,
@@ -75,6 +78,7 @@ import {
   compareLocalLights,
   computePackedLocalLightBounds,
   LOCAL_LIGHT_FLOATS,
+  LOCAL_LIGHT_GAIN_FLOAT,
   LOCAL_LIGHT_VEC4_COUNT,
   type LocalLight,
   MAX_LOCAL_LIGHTS,
@@ -124,7 +128,33 @@ import {
 } from './lumen-types.ts';
 import type { WorldCacheGridSpec } from './world-cache-grid.ts';
 
+export { type BloomParams, DEFAULT_BLOOM_PARAMS } from './lumen-bloom.ts';
 export { type LocalLight, MAX_LOCAL_LIGHTS } from './lumen-local-lights.ts';
+
+/** Most lights of effects lit at once (see `LumenGiPipeline.setEffectLights`). */
+export const MAX_EFFECT_LIGHTS = 8;
+
+/** Up to `max` of `lights` whose reach comes nearest `cameraPos`, in their original order. */
+function nearestLights(
+  lights: readonly LocalLight[],
+  cameraPos: readonly [number, number, number],
+  max: number,
+): readonly LocalLight[] {
+  if (lights.length <= max) return lights;
+  const gap = (l: LocalLight) =>
+    Math.hypot(
+      l.positionMeters[0] - cameraPos[0],
+      l.positionMeters[1] - cameraPos[1],
+      l.positionMeters[2] - cameraPos[2],
+    ) - l.rangeMeters;
+  return lights
+    .map((light, index) => ({ light, index, gap: gap(light) }))
+    .sort((a, b) => a.gap - b.gap)
+    .slice(0, max)
+    .sort((a, b) => a.index - b.index)
+    .map((e) => e.light);
+}
+
 export type {
   LumenGiOptions,
   LumenGiRuntimeOptions,
@@ -247,12 +277,14 @@ export class LumenGiPipeline {
 
   // Point and spot lights (see `lumen-local-lights.ts`): what the host set, and the packed copy the shaders read
   private localLights: readonly LocalLight[] = [];
+  private effectLights: readonly LocalLight[] = [];
   private localLightsDirty = false;
   private readonly localLightArray = new Float32Array(MAX_LOCAL_LIGHTS * LOCAL_LIGHT_FLOATS);
   private readonly localLightScratch = new Float32Array(MAX_LOCAL_LIGHTS * LOCAL_LIGHT_FLOATS);
   // Index in `localLights` of each packed light, so a different light in a slot is not taken for one moving
   private readonly localLightSources = new Int32Array(MAX_LOCAL_LIGHTS);
   private readonly localLightSourceScratch = new Int32Array(MAX_LOCAL_LIGHTS);
+  private readonly effectSourceScratch = new Int32Array(MAX_LOCAL_LIGHTS);
   private readonly localLightAttr = new StorageBufferAttribute(this.localLightArray, 4);
   private readonly localLightNode = storage(
     this.localLightAttr,
@@ -293,10 +325,22 @@ export class LumenGiPipeline {
   private compositeQuadA?: QuadMesh;
   private compositeQuadB?: QuadMesh;
 
-  // Most frames the composite tone maps straight to the output. On frames the exposure meter reads, it writes
-  // linear HDR here instead, the meter samples it, and `presentQuad` tone maps it to the output.
+  // The composite writes the lit frame here in linear HDR, before exposure. The meter samples it, layers drawn
+  // after the pipeline's own passes add to it, and `presentQuad` exposes and tone maps it to the output.
   private hdrTarget: RenderTarget;
   private presentQuad?: QuadMesh;
+  private readonly bloom = new BloomChain();
+  /** The effect volumes (see `vfx/volume-renderer.ts`); hand it what to draw with `submit`. */
+  readonly volumes = new VolumeRenderer();
+  /**
+   * On frames with effect volumes in view the composite draws here instead (see `createCompositeQuad`), and the
+   * volumes are laid over it into `hdrTarget`. One texel until the first such frame.
+   */
+  private readonly sceneLayersTarget: RenderTarget;
+  private compositeLayersQuadA?: QuadMesh;
+  private compositeLayersQuadB?: QuadMesh;
+  private bloomEnabled = true;
+  private bloomParams: BloomParams = { ...DEFAULT_BLOOM_PARAMS };
   private readonly meterTarget: RenderTarget;
   private meterQuad?: QuadMesh;
 
@@ -417,6 +461,18 @@ export class LumenGiPipeline {
     this.gbuffer = this.createGBufferTarget(this.width, this.height);
     this.glassTarget = this.createGlassTarget(this.width, this.height);
     this.hdrTarget = this.createHdrTarget(this.width, this.height);
+    this.sceneLayersTarget = new RenderTarget(1, 1, {
+      count: 3,
+      type: HalfFloatType,
+      minFilter: NearestFilter,
+      magFilter: NearestFilter,
+      generateMipmaps: false,
+      depthBuffer: false,
+    });
+    this.sceneLayersTarget.textures[0].name = 'output';
+    this.sceneLayersTarget.textures[1].name = 'glassReflection';
+    this.sceneLayersTarget.textures[2].name = 'glassTransmittance';
+    this.volumes.resize(this.width, this.height);
     this.meterTarget = new RenderTarget(EXPOSURE_METER_WIDTH, EXPOSURE_METER_HEIGHT, {
       type: FloatType,
       minFilter: NearestFilter,
@@ -437,12 +493,17 @@ export class LumenGiPipeline {
       Math.ceil(this.height / MESH_AO_TILE_PX),
     );
     this.meshShadow = new MeshSunShadowMap(this.uniforms);
+    this.bloomEnabled = options.bloom ?? true;
+    this.bloom.setSize(this.width, this.height, this.bloomEnabled);
+    this.setBloomParams({});
 
     this.setRuntimeOptions({
       giSmoothness: options.giSmoothness ?? 0.5,
       glossyReflections: options.glossyReflections ?? true,
       meshOcclusion: options.meshOcclusion ?? true,
       meshShadows: options.meshShadows ?? true,
+      volumeHalfResolution: options.volumeHalfResolution ?? false,
+      volumeSelfShadow: options.volumeSelfShadow ?? true,
     });
     this.buildComputeAndCompositePipelines();
   }
@@ -462,6 +523,13 @@ export class LumenGiPipeline {
     }
     if (options.meshOcclusion !== undefined) this.setMeshOcclusion(options.meshOcclusion);
     if (options.meshShadows !== undefined) this.setMeshShadows(options.meshShadows);
+    if (options.bloom !== undefined) this.setBloom(options.bloom);
+    if (options.volumeHalfResolution !== undefined) {
+      this.volumes.setHalfResolution(options.volumeHalfResolution);
+    }
+    if (options.volumeSelfShadow !== undefined) {
+      this.volumes.setSelfShadow(options.volumeSelfShadow);
+    }
   }
 
   get glossyReflections(): boolean {
@@ -517,6 +585,32 @@ export class LumenGiPipeline {
   setMeshShadows(enabled: boolean): void {
     this.meshShadowsEnabled = enabled;
     this.meshShadow.setEnabled(enabled);
+  }
+
+  get bloomOn(): boolean {
+    return this.bloomEnabled;
+  }
+
+  /** Turns the bloom on or off (see `LumenGiOptions.bloom`). Off, its blur targets shrink to one texel. */
+  setBloom(enabled: boolean): void {
+    this.bloomEnabled = enabled;
+    this.bloom.setEnabled(enabled);
+  }
+
+  /** Changes how the bloom looks; parameters left out keep their current values. */
+  setBloomParams(params: Partial<BloomParams>): void {
+    this.bloomParams = { ...this.bloomParams, ...params };
+    this.uniforms.uBloomThreshold.value = this.bloomParams.threshold;
+    this.uniforms.uBloomKnee.value = this.bloomParams.threshold * this.bloomParams.knee;
+    this.uniforms.uBloomRadius.value = this.bloomParams.radius;
+  }
+
+  /**
+   * The lit frame in linear HDR, before exposure, with a depth buffer of its own. Between `renderFrame` and
+   * `presentFrame` a host may draw more into it (the foreground layer does); what is drawn there is not metered.
+   */
+  get sceneHdrTarget(): RenderTarget {
+    return this.hdrTarget;
   }
 
   /**
@@ -634,6 +728,17 @@ export class LumenGiPipeline {
     this.localLightsDirty = true;
   }
 
+  /**
+   * Replaces the lights of effects (see `MAX_EFFECT_LIGHTS`). They are lit after the lights of
+   * `setLocalLights`, which keep their indices; with more than fit, the ones reaching nearest the camera are
+   * kept. Call again whenever they change; a change of `gain` alone does not disturb the GI.
+   */
+  setEffectLights(lights: readonly LocalLight[]): void {
+    if (lights.length === 0 && this.effectLights.length === 0) return;
+    this.effectLights = lights;
+    this.localLightsDirty = true;
+  }
+
   get localLightCount(): number {
     return this.uniforms.uLocalLightCount.value;
   }
@@ -644,17 +749,34 @@ export class LumenGiPipeline {
    * packed every frame.
    */
   private syncLocalLights(): void {
-    if (!this.localLightsDirty && this.localLights.length <= MAX_LOCAL_LIGHTS) return;
+    const lightCount = this.localLights.length + this.effectLights.length;
+    if (!this.localLightsDirty && lightCount <= MAX_LOCAL_LIGHTS) return;
     this.localLightsDirty = false;
     const cam = this.uniforms.uCameraPos.value;
+    const camPos: [number, number, number] = [cam.x, cam.y, cam.z];
     const scratch = this.localLightScratch;
     scratch.fill(0);
-    const count = packLocalLights(
+    // Effect lights take the last slots: the nearest `MAX_EFFECT_LIGHTS` of them, after the scene's lights
+    const effects = nearestLights(this.effectLights, camPos, MAX_EFFECT_LIGHTS);
+    const sceneCapacity = MAX_LOCAL_LIGHTS - effects.length;
+    const sceneCount = packLocalLights(
       this.localLights,
-      [cam.x, cam.y, cam.z],
-      scratch,
+      camPos,
+      scratch.subarray(0, sceneCapacity * LOCAL_LIGHT_FLOATS),
       this.localLightSourceScratch,
     );
+    const effectCount = packLocalLights(
+      effects,
+      camPos,
+      scratch.subarray(sceneCount * LOCAL_LIGHT_FLOATS),
+      this.effectSourceScratch,
+    );
+    // Effect lights are known by their index after all the scene's lights
+    for (let i = 0; i < effectCount; i++) {
+      this.localLightSourceScratch[sceneCount + i] =
+        this.localLights.length + this.effectSourceScratch[i];
+    }
+    const count = sceneCount + effectCount;
     const change = compareLocalLights(
       {
         data: this.localLightArray,
@@ -663,7 +785,18 @@ export class LumenGiPipeline {
       },
       { data: scratch, sources: this.localLightSourceScratch, count },
     );
-    if (change === 'same') return;
+    if (change === 'same') {
+      // Only a gain may differ; it is uploaded without telling the GI
+      let gainsMatch = true;
+      for (let i = 0; i < count; i++) {
+        const at = i * LOCAL_LIGHT_FLOATS + LOCAL_LIGHT_GAIN_FLOAT;
+        if (scratch[at] !== this.localLightArray[at]) {
+          gainsMatch = false;
+          break;
+        }
+      }
+      if (gainsMatch) return;
+    }
     this.localLightArray.set(scratch);
     this.localLightSources.set(this.localLightSourceScratch);
     this.localLightAttr.needsUpdate = true;
@@ -707,6 +840,9 @@ export class LumenGiPipeline {
     this.glassTarget = this.createGlassTarget(w, h);
     this.glassTargetHasContent = false;
     this.hdrTarget = this.createHdrTarget(w, h);
+    this.bloom.setSize(w, h, this.bloomEnabled);
+    if (this.sceneLayersTarget.width > 1) this.sceneLayersTarget.setSize(w, h);
+    this.volumes.resize(w, h);
     this.giHistoryA = this.createGiTextureSet(true);
     this.giHistoryB = this.createGiTextureSet(true);
     this.guideA = this.createGuideTexturePair();
@@ -728,6 +864,9 @@ export class LumenGiPipeline {
   }
 
   /**
+   * Draws the lit frame into the linear HDR target (`sceneHdrTarget`) and meters it; `presentFrame` then brings
+   * it to the output.
+   *
    * `glassScene` holds the see-through (glass) meshes, apart from `scene` so that neither pass has to walk the
    * other's objects; pass null while there are none and the see-through pass is skipped.
    */
@@ -986,25 +1125,78 @@ export class LumenGiPipeline {
       renderer.compute(this.meshAo!.passes);
     }
 
-    // 3. Full-Res Crisp Sun Shadow + Demodulated GI Upsample Composite
+    // 3. The effect volumes' cells for this frame, lit by the radiance cache just written
+    this.volumes.update(renderer, camera, latestCacheIsB, gpuTimer);
+    this.viewFrustum.setFromProjectionMatrix(
+      this.uniforms.uCurrViewProj.value,
+      camera.coordinateSystem,
+    );
+    const drawVolumes =
+      this.uniforms.uReflectionDebugView.value === 0 && this.volumes.prepareDraw(this.viewFrustum);
+
+    // 4. Full-Res Crisp Sun Shadow + Demodulated GI Upsample Composite, into the linear HDR target; with volumes
+    // in view into the layers they are laid over, then the volumes
     gpuTimer?.mark('composite');
-    const activeComposite = latestCacheIsB ? this.compositeQuadB! : this.compositeQuadA!;
-    // A debug view is not a lit frame, so it is not metered
-    if (this.stepExposureAndCheckMeter() && this.uniforms.uReflectionDebugView.value === 0) {
-      // A few times a second: composite to linear HDR, meter it, then tone map it to the output
-      this.uniforms.uCompositeHdr.value = 1;
+    const meterNow = this.stepExposureAndCheckMeter();
+    if (drawVolumes) {
+      if (
+        this.sceneLayersTarget.width !== this.width ||
+        this.sceneLayersTarget.height !== this.height
+      ) {
+        this.sceneLayersTarget.setSize(this.width, this.height);
+      }
+      const layersComposite = latestCacheIsB
+        ? this.compositeLayersQuadB!
+        : this.compositeLayersQuadA!;
+      renderer.setRenderTarget(this.sceneLayersTarget);
+      renderer.render(layersComposite, layersComposite.camera);
+      gpuTimer?.mark('vfxDraw');
+      this.volumes.draw(renderer, camera, this.hdrTarget);
+    } else {
+      const activeComposite = latestCacheIsB ? this.compositeQuadB! : this.compositeQuadA!;
       renderer.setRenderTarget(this.hdrTarget);
       renderer.render(activeComposite, activeComposite.camera);
-      this.meterExposure(renderer);
-      renderer.setRenderTarget(prevTarget);
-      renderer.render(this.presentQuad!, this.presentQuad!.camera);
-    } else {
-      this.uniforms.uCompositeHdr.value = 0;
-      renderer.setRenderTarget(prevTarget);
-      renderer.render(activeComposite, activeComposite.camera);
+    }
+    // A few times a second the exposure meter reads the frame, before anything else is drawn into it. A debug
+    // view is not a lit frame, so it is not metered.
+    if (meterNow && this.uniforms.uReflectionDebugView.value === 0) this.meterExposure(renderer);
+    renderer.setRenderTarget(prevTarget);
+
+    this.uniforms.uPrevViewProj.value.copy(this.uniforms.uCurrViewProj.value);
+    SHARED_PREV_VIEW_PROJ.value.copy(this.uniforms.uCurrViewProj.value);
+    this.uniforms.uPrevCameraPos.value.copy(this.uniforms.uCameraPos.value);
+    this.uniforms.uPrevCamForward.value.copy(this.uniforms.uCamForward.value);
+    this.uniforms.uPrevCamRight.value.copy(this.uniforms.uCamRight.value);
+    this.uniforms.uPrevCamUp.value.copy(this.uniforms.uCamUp.value);
+    this.uniforms.uPrevTanHalfFov.value = this.uniforms.uTanHalfFov.value;
+    this.uniforms.uPrevAspect.value = this.uniforms.uAspect.value;
+  }
+
+  /**
+   * Brings the HDR frame to the current render target: blurs its brightest parts into the bloom, then exposes
+   * and tone maps it. Call once per frame after `renderFrame` and after whatever the host drew into
+   * `sceneHdrTarget`.
+   */
+  presentFrame(
+    renderer: WebGPURenderer,
+    scene: Scene,
+    camera: PerspectiveCamera,
+    gpuTimer: GpuPassTimer | null = null,
+  ): void {
+    const outputTarget = renderer.getRenderTarget();
+    gpuTimer?.mark('bloom');
+    // The debug views show something other than the lit frame, which has nothing to glow
+    const bloomNow = this.bloomEnabled && this.uniforms.uReflectionDebugView.value === 0;
+    this.uniforms.uBloomIntensity.value = bloomNow ? this.bloomParams.intensity : 0;
+    if (bloomNow) {
+      this.bloom.render(renderer);
+      renderer.setRenderTarget(outputTarget);
     }
 
-    // 4. Optional 3D Probe Debug Spheres (clear depth so overlay spheres aren't rejected by stale depth)
+    gpuTimer?.mark('present');
+    renderer.render(this.presentQuad!, this.presentQuad!.camera);
+
+    // Optional 3D Probe Debug Spheres (clear depth so overlay spheres aren't rejected by stale depth)
     gpuTimer?.mark('debug');
     if (this.showProbeDebug) {
       this.ensureProbeDebugMesh(scene);
@@ -1016,15 +1208,6 @@ export class LumenGiPipeline {
         renderer.autoClear = prevAuto;
       }
     }
-
-    this.uniforms.uPrevViewProj.value.copy(this.uniforms.uCurrViewProj.value);
-    SHARED_PREV_VIEW_PROJ.value.copy(this.uniforms.uCurrViewProj.value);
-    this.uniforms.uPrevCameraPos.value.copy(this.uniforms.uCameraPos.value);
-    this.uniforms.uPrevCamForward.value.copy(this.uniforms.uCamForward.value);
-    this.uniforms.uPrevCamRight.value.copy(this.uniforms.uCamRight.value);
-    this.uniforms.uPrevCamUp.value.copy(this.uniforms.uCamUp.value);
-    this.uniforms.uPrevTanHalfFov.value = this.uniforms.uTanHalfFov.value;
-    this.uniforms.uPrevAspect.value = this.uniforms.uAspect.value;
   }
 
   /** Whether a mesh, or the reach of its occlusion around it, is within the camera's view. */
@@ -1051,6 +1234,8 @@ export class LumenGiPipeline {
       gbuffer: this.gbuffer,
       glassTarget: this.glassTarget,
       hdrTarget: this.hdrTarget,
+      bloomTexture: this.bloom.texture,
+      sceneLayersTarget: this.sceneLayersTarget,
       guideA: this.guideA,
       guideB: this.guideB,
       reflectionTex: this.reflectionTex,
@@ -1144,7 +1329,7 @@ export class LumenGiPipeline {
       computeNodes.push(fgPair.fromA, fgPair.fromB);
     }
 
-    const total = computeNodes.length + 5;
+    const total = computeNodes.length + 8;
     options.onProgress?.(0, total);
 
     // Compile compute shaders in bounded chunks so WebGPU / Metal compiler XPC services never drop the device
@@ -1188,12 +1373,21 @@ export class LumenGiPipeline {
       renderer.setRenderTarget(this.meterTarget);
       await renderer.compileAsync(this.meterQuad!, this.meterQuad!.camera);
       options.onProgress?.(computeNodes.length + 4, total);
+
+      await this.bloom.compileAsync(renderer);
+      options.onProgress?.(computeNodes.length + 5, total);
+
+      renderer.setRenderTarget(this.sceneLayersTarget);
+      await renderer.compileAsync(this.compositeLayersQuadA!, this.compositeLayersQuadA!.camera);
+      await renderer.compileAsync(this.compositeLayersQuadB!, this.compositeLayersQuadB!.camera);
+      options.onProgress?.(computeNodes.length + 6, total);
+
+      await this.volumes.compileAsync(renderer, camera, this.hdrTarget);
+      options.onProgress?.(computeNodes.length + 7, total);
     } finally {
       renderer.setRenderTarget(prevTarget);
     }
 
-    await renderer.compileAsync(this.compositeQuadA!, this.compositeQuadA!.camera);
-    await renderer.compileAsync(this.compositeQuadB!, this.compositeQuadB!.camera);
     await renderer.compileAsync(this.presentQuad!, this.presentQuad!.camera);
     options.onProgress?.(total, total);
   }
@@ -1283,6 +1477,9 @@ export class LumenGiPipeline {
     this.disposeComputeAndCompositePipelines();
     this.disposeScreenTargets();
     this.meterTarget.dispose();
+    this.bloom.dispose();
+    this.volumes.dispose();
+    this.sceneLayersTarget.dispose();
     this.meshShadow.dispose();
     this.voxelMaterial.dispose();
     this.staticVoxelMaterial.dispose();
@@ -1344,13 +1541,20 @@ export class LumenGiPipeline {
     }
     this.fgProbeComputeByTarget.clear();
 
-    for (const quad of [this.presentQuad, this.meterQuad]) {
+    for (const quad of [
+      this.presentQuad,
+      this.meterQuad,
+      this.compositeLayersQuadA,
+      this.compositeLayersQuadB,
+    ]) {
       if (!quad) continue;
       (quad.material as MeshBasicNodeMaterial).dispose();
       quad.dispose();
     }
     this.presentQuad = undefined;
     this.meterQuad = undefined;
+    this.compositeLayersQuadA = undefined;
+    this.compositeLayersQuadB = undefined;
   }
 
   private disposeScreenTargets(): void {
@@ -1397,13 +1601,17 @@ export class LumenGiPipeline {
     return rt;
   }
 
+  /**
+   * Filtered linearly for the bloom's downsampling taps (the meter and the present pass load texels). The
+   * depth buffer is for what a host draws in after the composite; the pipeline's own passes do not use it.
+   */
   private createHdrTarget(w: number, h: number): RenderTarget {
     const rt = new RenderTarget(w, h, {
       type: HalfFloatType,
-      minFilter: NearestFilter,
-      magFilter: NearestFilter,
+      minFilter: LinearFilter,
+      magFilter: LinearFilter,
       generateMipmaps: false,
-      depthBuffer: false,
+      depthBuffer: true,
     });
     rt.texture.name = 'sceneHdr';
     return rt;
@@ -1505,6 +1713,31 @@ export class LumenGiPipeline {
       normal: vec4(normalWorld.xyz.mul(0.5).add(0.5), roughness),
       worldRelPos: vec4(positionWorld.xyz.sub(cameraPosition), emissiveLuma.add(1.0)),
       velocity: vec4(velNode, metallic, float(GBUFFER_SURFACE_MESH)),
+    });
+    return material;
+  }
+
+  /**
+   * Material of the solid blocks of effects (sparks), drawn as instances into the same G-Buffer the voxels
+   * write, so they are lit like voxels. Each instance gives its linear albedo in `aParticleColor` and how
+   * strongly it glows in that colour in `aParticleGlow`. Their glow lights nothing around them, and they cast
+   * no shadows. Like `createMeshGBufferMaterial` it does not depend on a pipeline instance.
+   */
+  static createParticleGBufferMaterial(): MeshBasicNodeMaterial {
+    const color = attribute('aParticleColor', 'vec3');
+    const glow = attribute('aParticleGlow', 'float');
+    const wp4 = vec4(positionWorld, 1.0);
+    const cc = SHARED_CURR_VIEW_PROJ.mul(wp4).toVertexStage();
+    const pc = SHARED_PREV_VIEW_PROJ.mul(wp4).toVertexStage();
+    const velNode = cc.xy.div(cc.w).sub(pc.xy.div(pc.w));
+
+    const material = new MeshBasicNodeMaterial();
+    material.colorNode = vec4(color, 1.0);
+    material.mrtNode = mrt({
+      albedo: vec4(color, 1.0),
+      normal: vec4(normalWorld.xyz.mul(0.5).add(0.5), float(0.85)),
+      worldRelPos: vec4(positionWorld.xyz.sub(cameraPosition), glow.add(1.0)),
+      velocity: vec4(velNode, float(0.0), float(GBUFFER_SURFACE_VOXEL)),
     });
     return material;
   }
@@ -1705,8 +1938,22 @@ export class LumenGiPipeline {
 
     this.compositeQuadA = createCompositeQuad(ctx, this.atrousPing, this.cacheReadANode);
     this.compositeQuadB = createCompositeQuad(ctx, this.atrousPing, this.cacheReadBNode);
+    this.compositeLayersQuadA = createCompositeQuad(
+      ctx,
+      this.atrousPing,
+      this.cacheReadANode,
+      true,
+    );
+    this.compositeLayersQuadB = createCompositeQuad(
+      ctx,
+      this.atrousPing,
+      this.cacheReadBNode,
+      true,
+    );
+    this.volumes.build(ctx, this.cacheReadANode, this.cacheReadBNode);
     this.meterQuad = createMeterQuad(ctx);
     this.presentQuad = createPresentQuad(ctx);
+    this.bloom.build(ctx);
   }
 
   /** Frees the glossy reflection resources there are, then builds them again if glossy reflections are on. */

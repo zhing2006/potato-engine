@@ -15,16 +15,20 @@ import {
   max,
   min,
   mix,
+  mrt,
   normalize,
+  output,
   positionGeometry,
   positionWorld,
   pow,
+  property,
   reflect,
   screenCoordinate,
   select,
   smoothstep,
   sqrt,
   step,
+  texture,
   textureLoad,
   uint,
   vec3,
@@ -63,6 +67,7 @@ import {
   pow5,
   pow16,
   REFLECTION_TRACE_MAX_ROUGHNESS,
+  SCENE_LAYER_MAX_DISTANCE,
   TONE_CURVE_TOE,
 } from './lumen-types.ts';
 
@@ -79,11 +84,17 @@ import {
  *   reflection lobe looks at: the scene's bounced light by its mean direction, the prefiltered sky by the
  *   sky's visibility
  * - The nearest glass surface over the pixel, which tints what is behind it and takes over the reflection ray
+ *
+ * With `volumeOutputs` the quad is drawn into the three targets of `ctx.sceneLayersTarget` instead, for the
+ * frames that have effect volumes to blend in (see `vfx/volume-renderer.ts`). Beside the frame it writes the
+ * glass's own reflection with the distance of the glass (0 where there is none), and what the nearest pane lets
+ * through with the distance of the opaque surface behind everything.
  */
 export function createCompositeQuad(
   ctx: LumenPassContext,
   denoisedGi: GiTextureSet,
   cacheReadNode: StorageBufferNode<'vec4'>,
+  volumeOutputs = false,
 ): QuadMesh {
   const denoisedGiTex = denoisedGi.total;
   const { forEachLocalLight, traceRay, traceVisibilityRay } = createGpuRayHelpers(
@@ -97,6 +108,10 @@ export function createCompositeQuad(
   const gVelocityTex = ctx.gbuffer.textures[3];
   const glassTex = ctx.glassTarget.texture;
   const reflectionTex = ctx.reflectionTex;
+
+  // Written by the colour node below, read by the extra targets
+  const glassReflectionOut = property('vec4', 'glassReflectionOut');
+  const glassTransmittanceOut = property('vec4', 'glassTransmittanceOut');
 
   const mat = new MeshBasicNodeMaterial();
   mat.depthTest = false;
@@ -235,6 +250,12 @@ export function createCompositeQuad(
 
     const glassSample = vec4(0.0).toVar();
     const opaqueDist = select(isSurface.equal(uint(1)), length(relPosSample.xyz), float(1e9));
+    if (volumeOutputs) {
+      glassReflectionOut.assign(vec4(0.0));
+      glassTransmittanceOut.assign(
+        vec4(vec3(1.0), min(opaqueDist, float(SCENE_LAYER_MAX_DISTANCE))),
+      );
+    }
     const underGlass = uint(0).toVar();
     If(ctx.uHasGlass.greaterThan(0.5), () => {
       glassSample.assign(textureLoad(glassTex, pix));
@@ -508,6 +529,7 @@ export function createCompositeQuad(
         behind.add(0.01),
         128,
         true,
+        volumeOutputs,
       );
       // The pane takes over the pixel's reflection ray, so a polished surface behind it settles for the
       // fallback instead of going dark
@@ -516,6 +538,10 @@ export function createCompositeQuad(
 
       const glassReflection = textureLoad(reflectionTex, pix).xyz.mul(fresnel).toVar();
       outColor.addAssign(glassReflection);
+      if (volumeOutputs) {
+        glassReflectionOut.assign(vec4(min(glassReflection, vec3(60000.0)), glassSample.w));
+        glassTransmittanceOut.xyz.assign(through.nearTransmittance.mul(float(1.0).sub(fresnel)));
+      }
       debugReflection.assign(
         debugReflection.add(reflFallback).mul(behindGlass).add(glassReflection),
       );
@@ -523,11 +549,11 @@ export function createCompositeQuad(
       debugRoughness.assign(0.0);
     });
 
-    // Linear HDR, kept inside what a half-float target holds; tone mapped here unless the meter wants it raw
-    const hdr = min(outColor, vec3(60000.0));
-    const shown = select(ctx.uCompositeHdr.greaterThan(0.5), hdr, toneMap(ctx, hdr)).toVar();
+    // Linear HDR before exposure, kept inside what a half-float target holds. The debug views write what they
+    // show in its place: the reflection is tone mapped like the frame, the other two are shown as they are.
+    const shown = min(outColor, vec3(60000.0)).toVar();
     If(ctx.uReflectionDebugView.equal(1), () => {
-      shown.assign(toneMap(ctx, min(debugReflection, vec3(60000.0))));
+      shown.assign(min(debugReflection, vec3(60000.0)));
     })
       .ElseIf(ctx.uReflectionDebugView.equal(2), () => {
         shown.assign(debugWeight);
@@ -537,13 +563,24 @@ export function createCompositeQuad(
       });
     return vec4(shown, float(1.0));
   })();
+  if (volumeOutputs) {
+    mat.mrtNode = mrt({
+      output,
+      glassReflection: glassReflectionOut,
+      glassTransmittance: glassTransmittanceOut,
+    });
+  }
 
   return new QuadMesh(mat);
 }
 
-/** Night vision, exposure and ACES filmic tone mapping (with a gentler shadow toe) of a linear HDR colour. */
-export function toneMap(ctx: LumenPassContext, hdr: Node<'vec3'>): Node<'vec3'> {
-  const x = max(ctx.sky.nightVision(hdr).mul(ctx.uExposure), vec3(0.0));
+/** Night vision and exposure of a linear HDR colour: what the tone curve takes. */
+export function exposeHdr(ctx: LumenPassContext, hdr: Node<'vec3'>): Node<'vec3'> {
+  return max(ctx.sky.nightVision(hdr).mul(ctx.uExposure), vec3(0.0));
+}
+
+/** ACES filmic tone curve (with a gentler shadow toe) of an exposed colour. */
+export function toneCurve(x: Node<'vec3'>): Node<'vec3'> {
   const { a, b, c, d, e } = ACES_FIT;
   const aces = x.mul(x.mul(a).add(b)).div(x.mul(x.mul(c).add(d)).add(e));
   const { pivot, pivotValue, gamma } = TONE_CURVE_TOE;
@@ -597,7 +634,10 @@ export function createMeterQuad(ctx: LumenPassContext): QuadMesh {
   return new QuadMesh(mat);
 }
 
-/** Tone maps the HDR frame to the output on the frames the composite wrote it for the meter. */
+/**
+ * Exposes the HDR frame, adds the bloom and tone maps the sum to the output. The two debug views that are not
+ * light (reflection weight and roughness) pass through as the composite wrote them.
+ */
 export function createPresentQuad(ctx: LumenPassContext): QuadMesh {
   const hdrTex = ctx.hdrTarget.texture;
 
@@ -606,8 +646,19 @@ export function createPresentQuad(ctx: LumenPassContext): QuadMesh {
   mat.depthWrite = false;
   mat.vertexNode = vec4(positionGeometry.xy, float(0.0), float(1.0));
   mat.colorNode = Fn(() => {
-    const hdr = textureLoad(hdrTex, ivec2(screenCoordinate.xy)).xyz;
-    return vec4(toneMap(ctx, hdr), float(1.0));
+    const hdr = textureLoad(hdrTex, ivec2(screenCoordinate.xy)).xyz.toVar();
+    const exposed = exposeHdr(ctx, hdr).toVar();
+    If(ctx.uBloomIntensity.greaterThan(0.0), () => {
+      const bloomUv = screenCoordinate.xy.div(ctx.uScreenSize);
+      exposed.addAssign(
+        texture(ctx.bloomTexture, bloomUv).level(int(0)).xyz.mul(ctx.uBloomIntensity),
+      );
+    });
+    const shown = toneCurve(exposed).toVar();
+    If(ctx.uReflectionDebugView.greaterThanEqual(2), () => {
+      shown.assign(hdr);
+    });
+    return vec4(shown, float(1.0));
   })();
 
   return new QuadMesh(mat);

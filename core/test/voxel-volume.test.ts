@@ -11,6 +11,31 @@ import {
 } from '../src/index.ts';
 
 describe.concurrent('VoxelVolume sparse storage & CSG invariants', () => {
+  test('reads the solid mask of a box brick by brick exactly as voxel by voxel, past the volume edges too', () => {
+    const vol = new VoxelVolume({ sizeX: 32, sizeY: 32, sizeZ: 32, chunkSize: 16 });
+    // A uniform brick, a mixed one, a floor across many bricks, and air everywhere else
+    vol.fillBrickUniform(1, 1, 1, BUILTIN_MATERIAL_IDS.CONCRETE);
+    fillBox(vol, 0, 0, 0, 31, 2, 31, BUILTIN_MATERIAL_IDS.STONE_TILE);
+    vol.setVoxel(19, 20, 21, BUILTIN_MATERIAL_IDS.WOOD_PLANK);
+    vol.setVoxel(10, 10, 10, BUILTIN_MATERIAL_IDS.AIR);
+    // Not aligned to bricks, and hanging over the volume's low and high sides
+    const [ox, oy, oz, nx, ny, nz] = [-3, -2, 5, 29, 37, 30];
+    const mask = vol.readSolidMask(ox, oy, oz, nx, ny, nz);
+    let i = 0;
+    let solid = 0;
+    for (let z = 0; z < nz; z++) {
+      for (let y = 0; y < ny; y++) {
+        for (let x = 0; x < nx; x++, i++) {
+          const expected =
+            vol.getVoxel(ox + x, oy + y, oz + z) !== BUILTIN_MATERIAL_IDS.AIR ? 1 : 0;
+          if (mask[i] !== expected) throw new Error(`voxel ${ox + x},${oy + y},${oz + z}`);
+          solid += expected;
+        }
+      }
+    }
+    expect(solid).toBeGreaterThan(1000);
+  });
+
   test('promotes Empty -> Solid -> Mixed and collapses back when homogenized, recycling brick slots', () => {
     const vol = new VoxelVolume({ sizeX: 16, sizeY: 16, sizeZ: 16, chunkSize: 16 });
     expect(vol.allocatedBrickSlots).toBe(0);

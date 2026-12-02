@@ -1,5 +1,6 @@
 import { initPhysicsEngine, type SimulationWorld } from '@potato-engine/core';
 import {
+  type AutoExposureParams,
   checkWebGPUSupport,
   type EnginePrecompileProgress,
   EngineRenderer,
@@ -24,6 +25,7 @@ import {
   Vector3,
   VectorKeyframeTrack,
 } from 'three/webgpu';
+import { SANDBOX_CAMPFIRE, SANDBOX_CAMPFIRE_POSITION } from './sandbox-effects.ts';
 import {
   buildSampleGlbSolidBlock,
   buildSampleVoxCrate,
@@ -87,11 +89,19 @@ const SANDBOX_GI_OPTIONS = {
   worldProbeOriginMeters: [6, 0.4, 10] as const,
   worldProbeCellMeters: 1.0,
   worldProbeDims: [34, 10, 30] as const,
-  // `?meshAo=0` and `?meshShadow=0` turn the occlusion and the sun shadows of meshes off, for comparing a spot
-  // with and without them
+  // `?meshAo=0`, `?meshShadow=0` and `?bloom=0` turn the occlusion and the sun shadows of meshes and the
+  // bloom off, for comparing a spot with and without them
   meshOcclusion: SANDBOX_URL_PARAMS.get('meshAo') !== '0',
   meshShadows: SANDBOX_URL_PARAMS.get('meshShadow') !== '0',
+  bloom: SANDBOX_URL_PARAMS.get('bloom') !== '0',
 };
+
+/**
+ * The exposure follows the view only from one stop darker to two stops brighter than the reference, the limits
+ * the game's firing range uses, so night stays night and the sealed dark room stays dark until it is breached.
+ * The stock range lifts them by up to twelve stops, which blows out anything lit in them.
+ */
+const SANDBOX_AUTO_EXPOSURE: Partial<AutoExposureParams> = { minEv: -1, maxEv: 2 };
 
 // Palo Alto Airport on 20 May, the site and date the sky's light model was tuned at. The world is turned so the
 // mid-morning Sun stands where the scene's sunlit walls and the wall-breach demo expect it.
@@ -341,7 +351,7 @@ async function bootstrap(): Promise<void> {
   const syncControlsToPipeline = () => {
     engine.gi.setProbeDebugEnabled(chkProbes.checked);
     engine.gi.setReflectionDebugView(selReflectionDebug.value as ReflectionDebugView);
-    if (chkAutoExposure.checked) engine.gi.setAutoExposure(true);
+    if (chkAutoExposure.checked) engine.gi.setAutoExposure(true, SANDBOX_AUTO_EXPOSURE);
     else engine.gi.setExposure(heldExposure);
     updateTimeFromSlider();
     updateGiSmoothFromSlider();
@@ -575,7 +585,7 @@ async function bootstrap(): Promise<void> {
 
   chkAutoExposure.addEventListener('change', () => {
     if (chkAutoExposure.checked) {
-      engine.gi.setAutoExposure(true);
+      engine.gi.setAutoExposure(true, SANDBOX_AUTO_EXPOSURE);
     } else {
       // Hold whatever the meter had settled on
       heldExposure = engine.gi.exposure;
@@ -811,6 +821,9 @@ async function bootstrap(): Promise<void> {
       updateTimeFromSlider();
     },
   };
+
+  // The sample effect burns for the whole session; effects outlive the scene rebuilds
+  engine.vfx.play(SANDBOX_CAMPFIRE, { position: SANDBOX_CAMPFIRE_POSITION });
 
   await engine.precompileAsync((p) => reportPrecompileProgress(p, [42, 62], [62, 95], [95, 99]));
   refreshHudTelemetry();

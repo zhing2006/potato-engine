@@ -51,6 +51,12 @@ export interface LocalLight {
   sourceRadiusMeters?: number;
   /** Whether voxels shadow the light (default true). Off, it costs no rays but shines through walls. */
   castsShadows?: boolean;
+  /**
+   * Scale of the brightness that may change every frame (default 1), for a flicker or a fade. Unlike a change
+   * of `intensity` or `color`, it does not shorten the GI and reflection histories, so the light bounced from
+   * it trails its changes a little.
+   */
+  gain?: number;
 }
 
 /** Most local lights a frame lights with; past it, the ones nearest the camera are kept. */
@@ -162,7 +168,7 @@ export function packLocalLights(
     }
     out[o + 13] = l.castsShadows === false ? 0 : 1;
     out[o + 14] = l.rangeMeters;
-    out[o + 15] = 0;
+    out[o + 15] = Math.max(0, l.gain ?? 1);
   });
   return chosen.length;
 }
@@ -179,6 +185,8 @@ const PLACEMENT_FLOATS: readonly boolean[] = Array.from(
 );
 
 const RANGE_FLOAT = 14;
+/** Where a packed light keeps its `gain`, which the GI does not react to (see `compareLocalLights`). */
+export const LOCAL_LIGHT_GAIN_FLOAT = 15;
 const MAX_MOVE_SHARE_OF_RANGE = 0.5;
 
 export function compareLocalLights(
@@ -192,7 +200,7 @@ export function compareLocalLights(
     const o = slot * LOCAL_LIGHT_FLOATS;
     let slotMoved = false;
     for (let f = 0; f < LOCAL_LIGHT_FLOATS; f++) {
-      if (prev.data[o + f] === next.data[o + f]) continue;
+      if (f === LOCAL_LIGHT_GAIN_FLOAT || prev.data[o + f] === next.data[o + f]) continue;
       if (!PLACEMENT_FLOATS[f]) return 'changed';
       slotMoved = true;
     }
@@ -340,7 +348,7 @@ export function createLocalLightHelpers(
       dir,
       dist,
       nDotL: max(dot(surface.normal, dir), float(0.0)),
-      light: v1.xyz.mul(falloff.mul(cone.mul(cone))),
+      light: v1.xyz.mul(falloff.mul(cone.mul(cone)).mul(v3.w)),
       sourceRadius: v1.w,
       castsShadows: v3.y,
     };

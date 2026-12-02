@@ -1,4 +1,9 @@
-import { type DebrisParticle, type SimulationWorld, VOXEL_SIZE_METERS } from '@potato-engine/core';
+import {
+  type DebrisParticle,
+  FIXED_TIMESTEP_SEC,
+  type SimulationWorld,
+  VOXEL_SIZE_METERS,
+} from '@potato-engine/core';
 import {
   BoxGeometry,
   Color,
@@ -23,6 +28,8 @@ import { GpuPassTimer, type GpuPassTimings } from './gpu-pass-timer.ts';
 import { ChunkMeshManager } from './meshing/chunk-mesh-manager.ts';
 import { AtmosphereSky, type AtmosphereSkyOptions } from './sky/atmosphere-sky.ts';
 import { createProceduralVoxelTextureArray } from './textures/voxel-texture-array.ts';
+import { ParticleRenderer } from './vfx/particle-renderer.ts';
+import { VfxSystem } from './vfx/vfx-system.ts';
 import { createStrictWebGPURenderer } from './webgpu-guard.ts';
 
 export interface EngineTelemetry {
@@ -39,6 +46,11 @@ export interface EngineTelemetry {
   vertexAO: boolean;
   /** Smoothed GPU milliseconds per group of passes; null unless `trackGpuTimings` is on and supported. */
   gpuTimings: GpuPassTimings | null;
+  /** Effects playing, effect volumes alive in the atlas, drawn last frame, and effect lights. */
+  vfxEffects: number;
+  vfxVolumes: number;
+  vfxVolumesDrawn: number;
+  vfxLights: number;
 }
 
 export type EnginePrecompileStage = 'meshing' | 'shaders' | 'warmup';
@@ -81,6 +93,14 @@ export class EngineRenderer {
   readonly timelineEvents = new AnimationTimelineDispatcher();
   readonly gltfAssets = new GltfAssetManager();
   readonly audio = new SpatialAudioEngine();
+  /** Plays voxel effects (see `vfx/vfx-system.ts`); outlives `replaceSimulation`. */
+  readonly vfx = new VfxSystem();
+  /**
+   * Time the effects are drawn at, in seconds; null (the default) follows the simulation: its tick plus the
+   * interpolation factor, in fixed steps. A viewer that plays effects at its own pace sets it every frame.
+   */
+  vfxClock: number | null = null;
+  private vfxLightCount = 0;
 
   readonly textureArray: DataArrayTexture;
   /** Sun, Moon and atmosphere; outlives `replaceSimulation` so the time of day carries over. */
@@ -90,6 +110,7 @@ export class EngineRenderer {
   private giPipeline: LumenGiPipeline;
   private chunkManager: ChunkMeshManager;
 
+  private readonly particles: ParticleRenderer;
   private debrisMesh!: InstancedMesh;
   private debrisColorAttr!: InstancedBufferAttribute;
 
@@ -156,6 +177,7 @@ export class EngineRenderer {
     this.glassScene.add(this.chunkManager.transmissiveRoot);
 
     this.initDebrisInstancedMesh();
+    this.particles = new ParticleRenderer(this.scene);
     this.simulation.staticVolume.markAllNonEmptyChunksDirty();
   }
 
@@ -271,6 +293,7 @@ export class EngineRenderer {
     // Ensure debris InstancedMesh is visible during shader precompilation so its pipeline is cached
     const prevDebrisVis = this.debrisMesh.visible;
     this.debrisMesh.visible = true;
+    this.particles.setAlwaysDrawn(true);
     try {
       await this.giPipeline.precompileAsync(
         this.renderer,
@@ -293,10 +316,11 @@ export class EngineRenderer {
       );
     } finally {
       this.debrisMesh.visible = prevDebrisVis;
+      this.particles.setAlwaysDrawn(false);
     }
 
     if (hasForeground) {
-      await this.renderer.compileAsync(this.foreground.scene, this.foreground.camera);
+      await this.foreground.compileAsync(this.renderer, this.giPipeline);
       onProgress?.({
         stage: 'shaders',
         completed: totalShaders,
@@ -328,7 +352,10 @@ export class EngineRenderer {
     this.frameMsSmoothed = 16.67;
   }
 
-  /** Steps timer, meshes dirty chunks, interpolates dynamic bodies, renders Lumen GI + Foreground Layer. */
+  /**
+   * Steps timer, meshes dirty chunks, interpolates dynamic bodies, renders Lumen GI and the foreground layer
+   * into the linear HDR frame, then presents it.
+   */
   renderTick(timestampMs?: number, stepSimulation = true): number {
     this.timer.update(timestampMs);
     const dt = this.timer.getDelta();
@@ -355,6 +382,7 @@ export class EngineRenderer {
     this.foreground.worldSamplePosition.copy(_camPos);
 
     this.timelineEvents.update();
+    this.syncEffects();
 
     let visibleGlassScene: Scene | null = null;
     if (this.chunkManager.hasTransmissiveMeshes) {
@@ -376,6 +404,7 @@ export class EngineRenderer {
     );
     this.gpuTimer.mark('foreground');
     this.foreground.render(this.renderer, this.giPipeline, this.camera);
+    this.giPipeline.presentFrame(this.renderer, this.scene, this.camera, this.gpuTimer);
     this.gpuTimer.endFrame();
 
     return dt;
@@ -398,6 +427,10 @@ export class EngineRenderer {
       chunkSize: vol.chunkSize,
       vertexAO: this.chunkManager.vertexAOEnabled,
       gpuTimings: this.gpuTimer.supported ? this.gpuTimer.timings : null,
+      vfxEffects: this.vfx.activeCount,
+      vfxVolumes: this.giPipeline.volumes.volumeCount,
+      vfxVolumesDrawn: this.giPipeline.volumes.drawnCount,
+      vfxLights: this.vfxLightCount,
     };
   }
 
@@ -409,8 +442,23 @@ export class EngineRenderer {
     this.sky.dispose();
     this.textureArray.dispose();
     this.debrisMesh.geometry.dispose();
+    this.particles.dispose();
+    this.vfx.dispose();
     this.audio.dispose();
     this.renderer.dispose();
+  }
+
+  /** Brings the effects to this frame's time and hands their volumes, blocks and lights to the renderers. */
+  private syncEffects(): void {
+    const sim = this.simulation;
+    const time = this.vfxClock ?? (sim.tick + sim.alpha) * FIXED_TIMESTEP_SEC;
+    const frame = this.vfx.update(time, [_camPos.x, _camPos.y, _camPos.z], {
+      volume: sim.staticVolume,
+    });
+    this.giPipeline.volumes.submit(frame.volumes);
+    this.giPipeline.setEffectLights(frame.lights);
+    this.vfxLightCount = frame.lights.length;
+    this.particles.sync(frame.particles);
   }
 
   private initDebrisInstancedMesh(): void {

@@ -59,7 +59,7 @@ import { CONNECTIVITY_TICKS_PER_SECOND } from './connectivity-field.ts';
 import { GROWTH_PAGE_SLOTS_X, GROWTH_SLOT_CELLS, GROWTH_SLOT_DIMS } from './volume-atlas.ts';
 
 /** vec4s per volume in the parameter buffer (layout in `readVolume`). */
-export const VOLUME_PARAM_VEC4S = 13;
+export const VOLUME_PARAM_VEC4S = 14;
 /** Texels across a row of the temperature ramp texture; one row per volume. */
 export const VOLUME_GRADIENT_WIDTH = 64;
 /** Work list entry: bits 0-7 the volume's index, then 5 bits each for its brick's x, y and z. */
@@ -75,7 +75,7 @@ export const VOLUME_WORKGROUP_SIZE: [number, number, number] = [8, 8, 4];
  * Share of the Sun's light a cell of full albedo sends on toward the eye. One scattering alone would give a
  * quarter; thick smoke and cloud look brighter than that because the light scatters many times inside them.
  */
-const VOLUME_SUN_SCATTER = 0.5;
+const VOLUME_SUN_SCATTER = 0.55;
 /** Cells a cell looks through its own volume toward the Sun for what shades it. */
 const SELF_SHADOW_REACH_CELLS = 32;
 /** Optical depth past which a line toward the light lets under 1% through; it is not walked any further. */
@@ -85,21 +85,23 @@ const NOISE_SPREAD = 1.45;
 /** Cells a cell looks up through its own volume, along each of five lines, to see how much sky light it keeps. */
 const SKY_OCCLUSION_REACH_CELLS = 10;
 /** Share of the ambient light a cell keeps however much of its volume lies above it. */
-const SKY_OCCLUSION_FLOOR = 0.35;
+const SKY_OCCLUSION_FLOOR = 0.3;
 /** How far a cell looks for something between it and the Sun, in meters and in voxel steps. */
 const SUN_RAY_METERS = 48;
 const SUN_RAY_STEPS = 128;
 /** Transmittance below which a view ray has nothing more to gain. */
 const MIN_TRANSMITTANCE = 0.01;
 
-/** The pair of 3D textures a set of volumes lives in. */
+/** The pair of 3D textures and brick occupancy bitmap a set of volumes lives in. */
 export interface VolumePage {
   /** Extinction coefficient per cell, per meter (r32float). */
   extinction: Storage3DTexture;
-  /** Radiance each cell sends toward the eye (rgba16float). */
+  /** Radiance each cell sends toward the eye (rgba16float; alpha = 1 for live air cells, 0 for walls/pad). */
   lighting: Storage3DTexture;
   /** Most cells a view ray crosses in a volume of this page. */
   maxRaySteps: number;
+  /** Dimensions of this page in 8x8x8 bricks. */
+  brickDims: readonly [number, number, number];
 }
 
 export interface VolumeShared {
@@ -137,6 +139,7 @@ function readVolume(shared: VolumeShared, index: Node<'uint'>) {
   const v10 = at(10);
   const v11 = at(11);
   const v12 = at(12);
+  const v13 = at(13);
   return {
     originCell: v0.xyz,
     cellSize: v0.w,
@@ -161,13 +164,18 @@ function readVolume(shared: VolumeShared, index: Node<'uint'>) {
     temperatureScale: v9.x,
     heightFalloff: v9.y,
     selfShadow: v9.z,
+    colorSteps: v9.w,
     growthFront: v10.x,
     growthSoftness: v10.y,
     age: v10.z,
     fadeInSeconds: v10.w,
     /** The part of the box that may hold smoke, in its cells: all that is drawn. */
     drawLo: v11.xyz,
+    noiseWarp: v11.w,
     drawHi: v12.xyz,
+    densityFloor: v12.w,
+    shapeWarp: v13.x,
+    shapeWarpScale: v13.y,
   };
 }
 
@@ -260,8 +268,12 @@ function fractalNoise(
 
 /**
  * Density in 0..1 of a volume's shape at `position`: 1 well inside, falling to 0 across `softness` at its edge.
- * A sphere has radius `extent.x`. A cylinder or cone stands on `center` along `up`, `extent.y` tall, its radius
- * running from `extent.x` at the foot to `extent.z` at the top.
+ * - `sphere` (0): radius `extent.x`.
+ * - `cylinder` (1) / `cone` (2): stands on `center` along `up`, `extent.y` tall, radius `extent.x..extent.z`.
+ * - `ring` (3): torus in plane perpendicular to `up`, major radius `extent.x`, radial tube half-width `extent.y`,
+ *   vertical half-height `extent.z`.
+ * - `plume` (4): mushroom column joining a vertical stem (`extent.y` tall) and an oblate cap of horizontal
+ *   radius `extent.x` and vertical half-height `extent.z` via smooth union.
  */
 function shapeDensity(
   position: Node<'vec3'>,
@@ -277,14 +289,36 @@ function shapeDensity(
 
   const height = max(volume.shapeExtent.y, float(1e-4));
   const along = dot(rel, volume.shapeUp).toVar();
-  const radial = length(rel.sub(volume.shapeUp.mul(along)));
-  const radius = mix(
-    volume.shapeExtent.x,
-    volume.shapeExtent.z,
-    clamp(along.div(height), float(0.0), float(1.0)),
-  );
+  const radial = length(rel.sub(volume.shapeUp.mul(along))).toVar();
+  const hFrac = clamp(along.div(height), float(0.0), float(1.0));
+  const radius = mix(volume.shapeExtent.x, volume.shapeExtent.z, hFrac);
   const column = min(edge(radius.sub(radial)), min(edge(along), edge(height.sub(along))));
-  return select(volume.shapeType.lessThan(0.5), sphere, column);
+
+  const tubeR = max(volume.shapeExtent.y, float(1e-4));
+  const tubeH = max(volume.shapeExtent.z, float(1e-4));
+  const ringDx = abs(radial.sub(volume.shapeExtent.x)).div(tubeR);
+  const ringDy = abs(along).div(tubeH);
+  const ringDist = sqrt(ringDx.mul(ringDx).add(ringDy.mul(ringDy)));
+  const ring = edge(float(1.0).sub(ringDist).mul(min(tubeR, tubeH)));
+
+  // Plume / mushroom SDF: smooth union of flared stem and wide oblate cap sitting at `along = height`
+  const capR = max(volume.shapeExtent.x, float(1e-4));
+  const capH = max(volume.shapeExtent.z, float(1e-4));
+  const stemR = mix(capR.mul(0.5), capR.mul(0.32), hFrac);
+  const dStem = max(radial.sub(stemR), max(along.negate(), along.sub(height)));
+  const capDx = radial.div(capR);
+  const capDy = along.sub(height).div(capH);
+  const dCap = sqrt(capDx.mul(capDx).add(capDy.mul(capDy)))
+    .sub(1.0)
+    .mul(min(capR, capH));
+  const k = max(capR.mul(0.38), float(1e-4));
+  const hMix = clamp(float(0.5).add(dStem.sub(dCap).mul(0.5).div(k)), float(0.0), float(1.0));
+  const dPlume = mix(dStem, dCap, hMix).sub(k.mul(hMix).mul(float(1.0).sub(hMix)));
+  const plume = edge(dPlume.negate());
+
+  const ringOrCol = select(volume.shapeType.greaterThan(2.5), ring, column);
+  const nonSphere = select(volume.shapeType.greaterThan(3.5), plume, ringOrCol);
+  return select(volume.shapeType.lessThan(0.5), sphere, nonSphere);
 }
 
 /**
@@ -326,9 +360,8 @@ function growthFactor(
 
 /**
  * Compute pass 1: the extinction coefficient of each cell of the bricks in the work list, from the volume's
- * shape and noise. Cells inside a solid voxel of the static world hold nothing. The noise takes only the
- * cell's whole-number place in the world, the volume's seed and its drift so far, so the same effect looks
- * the same on every machine.
+ * shape, optional domain-warped fractal noise, and density floor. Cells inside a solid voxel of the static
+ * world hold nothing.
  */
 export function createVolumeExtinctionComputeFn(
   ctx: LumenPassContext,
@@ -356,19 +389,86 @@ export function createVolumeExtinctionComputeFn(
         const solid = sampleVoxel(voxel.x.toInt(), voxel.y.toInt(), voxel.z.toInt());
         If(solid.equal(uint(0)), () => {
           const position = worldCell.add(0.5).mul(volume.cellSize).toVar();
-          const shape = shapeDensity(position, volume).toVar();
-          // Known before the noise, which is the costly part: a cell outside the shape, or one the front of a
-          // growing volume has not reached, holds nothing
           const scale = volume.densityScale.toVar();
           if (growth) scale.mulAssign(growthFactor(growth, volume, item.cell));
-          If(shape.mul(scale).greaterThan(0.0), () => {
-            const noise = fractalNoise(
-              position.add(volume.noiseOffset).mul(volume.noiseFrequency),
-              volume.noiseOctaves.toInt(),
-              volume.seed.toUint(),
-            );
-            const density = max(shape.mul(float(1.0).add(volume.noiseStrength.mul(noise))), 0.0);
-            sigma.assign(density.mul(scale).mul(volume.extinction));
+          If(scale.greaterThan(0.0), () => {
+            const seedU = volume.seed.toUint().toVar();
+            const shapePos = position.toVar();
+            // Spatial SDF displacement BEFORE `shapeDensity`: pushes organic lobes & flame tongues outward
+            // so silhouettes break free of rigid spheres, cylinders and pyramid cones.
+            If(volume.shapeWarp.greaterThan(1e-4), () => {
+              const spFreq = volume.noiseFrequency.mul(max(volume.shapeWarpScale, float(0.1)));
+              const sp = position.add(volume.noiseOffset).mul(spFreq).toVar();
+              const oct = (p: Node<'vec3'>, salt: number) =>
+                valueNoise(p, seedU.add(uint(salt)))
+                  .mul(2.0)
+                  .sub(1.0)
+                  .mul(0.7)
+                  .add(
+                    valueNoise(p.mul(2.03).add(vec3(5.2, 9.7, 3.4)), seedU.add(uint(salt + 101)))
+                      .mul(2.0)
+                      .sub(1.0)
+                      .mul(0.3),
+                  );
+              const disp = vec3(
+                oct(sp, 71),
+                oct(sp.add(vec3(17.3, 6.1, 11.9)), 83),
+                oct(sp.add(vec3(4.9, 19.1, 7.3)), 97),
+              ).toVar();
+              // Pointed cones (flames) stay anchored at the fuel base while whipping wider toward the tips
+              const isPointedCone = volume.shapeType
+                .greaterThan(1.5)
+                .and(volume.shapeType.lessThan(2.5))
+                .and(volume.shapeExtent.z.lessThan(volume.shapeExtent.x.mul(0.35)));
+              If(isPointedCone, () => {
+                const h = clamp(
+                  dot(position.sub(volume.shapeCenter), volume.shapeUp).div(
+                    max(volume.shapeExtent.y, float(1e-4)),
+                  ),
+                  float(0.0),
+                  float(1.0),
+                );
+                const alongComp = volume.shapeUp.mul(dot(disp, volume.shapeUp));
+                const lateralComp = disp.sub(alongComp);
+                const lateralBoost = mix(float(0.28), float(1.35), h);
+                const verticalBoost = mix(float(0.2), float(0.85), h);
+                disp.assign(lateralComp.mul(lateralBoost).add(alongComp.mul(verticalBoost)));
+              });
+              shapePos.addAssign(disp.mul(volume.shapeWarp));
+            });
+            const shape = shapeDensity(shapePos, volume).toVar();
+            If(shape.greaterThan(0.0), () => {
+              const samplePos = position.add(volume.noiseOffset).toVar();
+              If(volume.noiseWarp.greaterThan(1e-4), () => {
+                const wp = samplePos.mul(volume.noiseFrequency.mul(0.55));
+                const wx = valueNoise(wp, seedU.add(uint(17)))
+                  .mul(2.0)
+                  .sub(1.0);
+                const wy = valueNoise(wp.add(vec3(11.3, 4.7, 8.1)), seedU.add(uint(31)))
+                  .mul(2.0)
+                  .sub(1.0);
+                const wz = valueNoise(wp.add(vec3(3.1, 13.7, 5.9)), seedU.add(uint(53)))
+                  .mul(2.0)
+                  .sub(1.0);
+                samplePos.addAssign(vec3(wx, wy, wz).mul(volume.noiseWarp));
+              });
+              const noise = fractalNoise(
+                samplePos.mul(volume.noiseFrequency),
+                volume.noiseOctaves.toInt(),
+                seedU,
+              );
+              const rawDensity = max(
+                shape.mul(float(1.0).add(volume.noiseStrength.mul(noise))),
+                0.0,
+              );
+              const floorVal = clamp(volume.densityFloor, float(0.0), float(0.95));
+              const carved = max(
+                rawDensity.sub(floorVal).div(max(float(1.0).sub(floorVal), float(1e-3))),
+                0.0,
+              );
+              const density = select(floorVal.greaterThan(1e-4), carved, rawDensity);
+              sigma.assign(density.mul(scale).mul(volume.extinction));
+            });
           });
         });
       },
@@ -381,9 +481,9 @@ export function createVolumeExtinctionComputeFn(
 
 /**
  * Compute pass 2: the radiance each cell of the bricks in the work list sends toward the eye. A glowing volume
- * looks its colour up by temperature; any other is lit by the world radiance cache and by the Sun, which walls
- * and, where the volume asks for it, the volume itself shadow. It runs after pass 1 so the cells toward the
- * Sun are already written.
+ * looks its colour up by temperature (optionally quantized into discrete bands); any other is lit by the world
+ * radiance cache and by the Sun, with optional self-shadowing. Alpha stores 1 for live air cells and 0 for
+ * padded/solid cells so raymarch lighting interpolation never bleeds black out of walls.
  */
 export function createVolumeLightingComputeFn(
   ctx: LumenPassContext,
@@ -401,28 +501,35 @@ export function createVolumeLightingComputeFn(
     const texel = ivec3(cellF.add(volume.pageOffset)).toVar();
     const position = volume.originCell.add(cellF).add(0.5).mul(volume.cellSize).toVar();
     const radiance = vec3(0.0).toVar();
-    // Cells past the box's far side (it is padded to whole bricks) and cells inside a solid voxel hold no
-    // smoke, so they are never drawn and are not lit. Lighting one inside a wall is among the costliest: every
-    // line it traces is blocked at once. They are still written, black: a cell freed by a blast shows black
-    // until its brick's next refresh rather than whatever the slot held before, maybe another volume's glow.
+
     const voxel = floor(volume.originCell.add(cellF).div(volume.cellsPerVoxel));
     const live = cellF.x
       .lessThan(volume.dims.x)
       .and(cellF.y.lessThan(volume.dims.y))
       .and(cellF.z.lessThan(volume.dims.z))
-      .and(sampleVoxel(voxel.x.toInt(), voxel.y.toInt(), voxel.z.toInt()).equal(uint(0)));
+      .and(sampleVoxel(voxel.x.toInt(), voxel.y.toInt(), voxel.z.toInt()).equal(uint(0)))
+      .toVar();
 
     If(live, () => {
-      If(volume.gradientRow.greaterThanEqual(0.0), () => {
+      const hasGlow = volume.gradientRow.greaterThanEqual(0.0);
+      const hasAlbedo = dot(volume.albedo, volume.albedo).greaterThan(1e-5);
+      // Emissive contribution (fire, flash, or hot core of a hybrid fire-to-smoke cloud)
+      If(hasGlow, () => {
         const sigma = texture3DLoad(page.extinction, texel).x;
-        If(sigma.greaterThan(0.0), () => {
+        If(sigma.greaterThan(0.0).and(volume.temperatureScale.greaterThan(1e-4)), () => {
           const above = max(dot(position.sub(volume.shapeCenter), volume.shapeUp), float(0.0));
           const cooling = clamp(float(1.0).sub(above.mul(volume.heightFalloff)), 0.0, 1.0);
-          const temperature = clamp(
+          const rawTemp = clamp(
             sigma.div(volume.extinction).mul(cooling).mul(volume.temperatureScale),
             0.0,
             1.0,
-          );
+          ).toVar();
+          const temperature = rawTemp.toVar();
+          If(volume.colorSteps.greaterThan(1.5), () => {
+            const n = floor(volume.colorSteps.add(0.5));
+            const band = min(n.sub(1.0), floor(rawTemp.mul(n)));
+            temperature.assign(band.div(max(n.sub(1.0), float(1.0))));
+          });
           const at = temperature.mul(VOLUME_GRADIENT_WIDTH - 1);
           const lower = floor(at);
           const row = volume.gradientRow.toInt();
@@ -431,9 +538,11 @@ export function createVolumeLightingComputeFn(
             shared.gradients,
             ivec2(min(lower.add(1.0), float(VOLUME_GRADIENT_WIDTH - 1)).toInt(), row),
           ).xyz;
-          radiance.assign(mix(cold, hot, at.sub(lower)).mul(volume.brightness));
+          radiance.addAssign(mix(cold, hot, at.sub(lower)).mul(volume.brightness));
         });
-      }).Else(() => {
+      });
+      // Scene-lit contribution (pure smoke/fog, or the cooled smoke body of a hybrid explosion plume)
+      If(hasAlbedo, () => {
         const ambient = sampleProbeCache(position, vec3(0.0), LUMEN_PROBE_SAMPLE_CONFIG).toVar();
         const sun = vec3(0.0).toVar();
         const sunRay = traceVisibilityRay(
@@ -446,10 +555,6 @@ export function createVolumeLightingComputeFn(
           sun.assign(ctx.uSunColor.mul(sunRay.transmittance).mul(VOLUME_SUN_SCATTER));
         });
         If(volume.selfShadow.mul(shared.uSelfShadow).greaterThan(0.5), () => {
-          // Optical depth through the volume's own cells along `dir`, from where the ray leaves this cell to
-          // `reach` cells away or the end of the box. The ray is walked cell by cell, each weighted by the
-          // length it runs through it: sampling at fixed steps instead picks a slightly different set of
-          // cells for each neighbour, which shows as streaks across smooth smoke.
           const depthAlong = (dir: Node<'vec3'>, reach: number) => {
             const steps = Math.ceil(reach * Math.sqrt(3)) + 1;
             const origin = cellF.add(0.5);
@@ -475,7 +580,6 @@ export function createVolumeLightingComputeFn(
               .toVar();
             const t = float(0.0).toVar();
             const depth = float(0.0).toVar();
-            // In cells times extinction: past it the line lets almost nothing through
             const opaqueDepth = float(OPAQUE_OPTICAL_DEPTH).div(volume.cellSize);
             const advance = () => {
               If(tMax.x.lessThan(tMax.y).and(tMax.x.lessThan(tMax.z)), () => {
@@ -494,7 +598,6 @@ export function createVolumeLightingComputeFn(
                   cell.z.addAssign(stepSign.z);
                 });
             };
-            // Out of this cell first: a cell does not shade itself
             advance();
             Loop(steps, () => {
               If(
@@ -521,27 +624,25 @@ export function createVolumeLightingComputeFn(
           If(dot(sun, sun).greaterThan(0.0), () => {
             sun.mulAssign(exp(depthAlong(ctx.uSunDir, SELF_SHADOW_REACH_CELLS).negate()));
           });
-          // The sky light reaches the cell from every side, so it is only partly blocked by what lies above.
-          // Looking up along one line alone gives each column of cells its own shade, which shows as streaks;
-          // five lines fanned out over the sky spread it.
           const skyThrough = float(0.0).toVar();
           for (const [x, z] of [
             [0, 0],
-            [1, 0],
-            [-1, 0],
-            [0, 1],
-            [0, -1],
+            [0.85, 0.52],
+            [-0.52, 0.85],
+            [-0.85, -0.52],
+            [0.52, -0.85],
           ]) {
             const dir = normalize(vec3(x, 1.0, z));
             skyThrough.addAssign(exp(depthAlong(dir, SKY_OCCLUSION_REACH_CELLS).negate()));
           }
           ambient.mulAssign(mix(float(SKY_OCCLUSION_FLOOR), float(1.0), skyThrough.div(5.0)));
         });
-        radiance.assign(volume.albedo.mul(ambient.add(sun)));
+        radiance.addAssign(volume.albedo.mul(ambient.add(sun)));
       });
     });
 
-    textureStore(page.lighting, uvec3(texel), vec4(min(radiance, vec3(60000.0)), 1.0));
+    const liveAlpha = select(live, float(1.0), float(0.0));
+    textureStore(page.lighting, uvec3(texel), vec4(min(radiance, vec3(60000.0)), liveAlpha));
   });
 }
 
@@ -562,7 +663,6 @@ export function createVolumeGuideQuad(ctx: LumenPassContext, shared: VolumeShare
   const [, reflection, transmittance] = ctx.sceneLayersTarget.textures;
   const mat = quadMaterial();
   mat.fragmentNode = Fn(() => {
-    // Pixel coordinates are kept in floats and clamped there; whole numbers are exact
     const base = floor(screenCoordinate.xy).mul(shared.uAccumScale).toVar();
     const maxPix = ctx.uScreenSize.sub(1.0).toVar();
     const best = min(base, maxPix).toVar();
@@ -588,19 +688,20 @@ export function createVolumeGuideQuad(ctx: LumenPassContext, shared: VolumeShare
 
 /**
  * Material of a volume's bounding box, drawn back faces only so the box still covers the screen with the camera
- * inside it. Each pixel walks its view ray through the cells from where it enters the box to where it leaves
- * or meets the opaque scene, one cell at a time, adding up what the cells send and what they let through.
- * The walk is split where the ray meets the nearest glass: `front` gets the part before it, `back` the rest.
- * Both are premultiplied radiance with the transmittance left in alpha, and the blending lays each box over
- * what is already there, so boxes must be drawn far to near.
+ * inside it. Each pixel walks its view ray through cells via DDA, skipping unoccupied 8x8x8 bricks in one
+ * leap via `brickMask`. Extinction stays per-cell for crisp voxel edges; non-glowing volumes interpolate
+ * lighting across live neighbour cells at the ray segment midpoint to remove self-shadow vertical striping.
  */
 export function createVolumeRaymarchMaterial(
   ctx: LumenPassContext,
   shared: VolumeShared,
   page: VolumePage,
+  brickMask: StorageBufferNode<'uint'>,
 ): MeshBasicNodeMaterial {
   const frontOut = property('vec4', 'volumeFrontOut');
   const backOut = property('vec4', 'volumeBackOut');
+  const [pageBricksX, pageBricksY] = page.brickDims;
+  const pageBricksXY = pageBricksX * pageBricksY;
 
   const mat = new MeshBasicNodeMaterial();
   mat.side = BackSide;
@@ -631,15 +732,12 @@ export function createVolumeRaymarchMaterial(
     const depths = textureLoad(shared.guide, ivec2(screenCoordinate.xy));
     const opaqueDist = depths.x.toVar();
     const glassDist = depths.y.toVar();
-    // Glass behind the opaque surface is not in front of anything the ray reaches
     const splitDist = select(
       glassDist.greaterThan(0.0).and(glassDist.lessThan(opaqueDist)),
       glassDist,
       float(1e9),
     ).toVar();
 
-    // Cell space: the box spans 0..dims and the part of it that may hold smoke lo..hi; the ray is origin +
-    // direction * meters
     const cellSize = volume.cellSize.toVar();
     const lo = volume.drawLo.toVar();
     const hi = volume.drawHi.toVar();
@@ -658,6 +756,43 @@ export function createVolumeRaymarchMaterial(
     const backColor = vec3(0.0).toVar();
     const backThrough = float(1.0).toVar();
 
+    const isBrickOccupied = (localCell: Node<'vec3'>) => {
+      const pageBrick = floor(localCell.add(volume.pageOffset).mul(0.125));
+      const brickIdx = pageBrick.x
+        .toUint()
+        .add(pageBrick.y.toUint().mul(uint(pageBricksX)))
+        .add(pageBrick.z.toUint().mul(uint(pageBricksXY)));
+      const maskWord = brickMask.element(brickIdx.shiftRight(uint(5)));
+      return maskWord.bitAnd(uint(1).shiftLeft(brickIdx.bitAnd(uint(31)))).notEqual(uint(0));
+    };
+
+    // Valid-neighbor trilinear lighting lookup at a local cell-space point, avoiding solid-wall and
+    // unoccupied-brick bleed from previously owned slots or cleared bricks.
+    const sampleSmoothLighting = (posLocal: Node<'vec3'>) => {
+      const maxC = volume.dims.sub(1.0);
+      const p = clamp(posLocal.sub(0.5), vec3(0.0), maxC).toVar();
+      const b = floor(p).toVar();
+      const f = p.sub(b).toVar();
+      const sum = vec3(0.0).toVar();
+      const weight = float(0.0).toVar();
+      for (const dz of [0, 1]) {
+        const wz = dz === 0 ? float(1.0).sub(f.z) : f.z;
+        for (const dy of [0, 1]) {
+          const wy = dy === 0 ? float(1.0).sub(f.y) : f.y;
+          for (const dx of [0, 1]) {
+            const wx = dx === 0 ? float(1.0).sub(f.x) : f.x;
+            const c = min(b.add(vec3(dx, dy, dz)), maxC);
+            const sample = texture3DLoad(page.lighting, ivec3(c.add(volume.pageOffset)));
+            const valid = select(isBrickOccupied(c), sample.w, float(0.0));
+            const w = wx.mul(wy).mul(wz).mul(valid);
+            sum.addAssign(sample.xyz.mul(w));
+            weight.addAssign(w);
+          }
+        }
+      }
+      return vec4(sum, weight);
+    };
+
     If(tStart.lessThan(tEnd), () => {
       const t = tStart.toVar();
       const start = origin.add(dirCells.mul(t.add(cellSize.mul(1e-3))));
@@ -667,13 +802,41 @@ export function createVolumeRaymarchMaterial(
         select(safeDir.y.greaterThan(0.0), float(1.0), float(-1.0)),
         select(safeDir.z.greaterThan(0.0), float(1.0), float(-1.0)),
       ).toVar();
+      const stepPos = max(stepSign, vec3(0.0)).toVar();
       const tDelta = abs(invDirCells).toVar();
-      // Meters along the ray at which it leaves the current cell through each axis
-      const tMax = cell
-        .add(max(stepSign, vec3(0.0)))
-        .sub(origin)
-        .mul(invDirCells)
-        .toVar();
+      const tMax = cell.add(stepPos).sub(origin).mul(invDirCells).toVar();
+      // Pure lit smoke/fog always uses smooth analytical integration; hybrid fire-to-smoke stays crisp while
+      // burning and switches to smooth smoke shading once cooled.
+      const isLitVolume = volume.gradientRow
+        .lessThan(0.0)
+        .or(volume.temperatureScale.lessThan(0.1));
+      // Helper: evaluates smooth lighting at `distMeters` along the ray, falling back to `fallback`
+      const evalSmoothAt = (distMeters: Node<'float'>, fallback: Node<'vec3'>) => {
+        const pos = origin.add(dirCells.mul(distMeters));
+        const s = sampleSmoothLighting(pos);
+        return select(s.w.greaterThan(1e-4), s.xyz.div(max(s.w, float(1e-4))), fallback);
+      };
+      // Exact integral of linear radiance R0..R1 under constant extinction sigma across segment length `segLen`
+      const integrateSegment = (
+        r0: Node<'vec3'>,
+        r1: Node<'vec3'>,
+        sigmaVal: Node<'float'>,
+        segLen: Node<'float'>,
+        accColor: Node<'vec3'>,
+        accThrough: Node<'float'>,
+      ) => {
+        const tau = sigmaVal.mul(segLen).toVar();
+        const through = exp(tau.negate()).toVar();
+        const wTotal = float(1.0).sub(through).toVar();
+        const wSlope = select(
+          tau.greaterThan(1e-3),
+          wTotal.div(max(tau, float(1e-3))).sub(through),
+          tau.mul(0.5),
+        );
+        const contrib = r0.mul(wTotal).add(r1.sub(r0).mul(wSlope));
+        accColor.addAssign(contrib.mul(accThrough));
+        accThrough.mulAssign(through);
+      };
 
       Loop(page.maxRaySteps, () => {
         If(
@@ -689,50 +852,92 @@ export function createVolumeRaymarchMaterial(
             Break();
           },
         );
-        const tExit = min(min(tMax.x, tMax.y), min(tMax.z, tEnd)).toVar();
-        const texel = ivec3(cell.add(volume.pageOffset)).toVar();
-        const sigma = texture3DLoad(page.extinction, texel).x.toVar();
-        If(sigma.greaterThan(0.0), () => {
-          const radiance = texture3DLoad(page.lighting, texel).xyz.toVar();
-          const frontLength = max(min(tExit, splitDist).sub(t), float(0.0));
-          const backLength = max(tExit.sub(max(t, splitDist)), float(0.0));
-          If(frontLength.greaterThan(0.0), () => {
-            const through = exp(sigma.mul(frontLength).negate());
-            frontColor.addAssign(radiance.mul(frontThrough.mul(float(1.0).sub(through))));
-            frontThrough.mulAssign(through);
-          });
-          If(backLength.greaterThan(0.0), () => {
-            const through = exp(sigma.mul(backLength).negate());
-            backColor.addAssign(radiance.mul(backThrough.mul(float(1.0).sub(through))));
-            backThrough.mulAssign(through);
-          });
-        });
-        // Nothing further shows through: the part in front is opaque, or the ray is past the glass and the
-        // part behind is
-        If(
-          frontThrough
-            .lessThan(MIN_TRANSMITTANCE)
-            .or(tExit.greaterThanEqual(splitDist).and(backThrough.lessThan(MIN_TRANSMITTANCE))),
-          () => {
-            Break();
-          },
-        );
 
-        If(tMax.x.lessThan(tMax.y).and(tMax.x.lessThan(tMax.z)), () => {
-          t.assign(tMax.x);
-          tMax.x.addAssign(tDelta.x);
-          cell.x.addAssign(stepSign.x);
-        })
-          .ElseIf(tMax.y.lessThan(tMax.z), () => {
-            t.assign(tMax.y);
-            tMax.y.addAssign(tDelta.y);
-            cell.y.addAssign(stepSign.y);
+        // Empty-brick skip: leap across unoccupied 8x8x8 bricks without touching 3D textures
+        const occupied = isBrickOccupied(cell);
+
+        If(occupied.not(), () => {
+          const brickLo = floor(cell.mul(0.125)).mul(8.0).toVar();
+          const brickHi = brickLo.add(7.0);
+          const brickExit = brickLo.add(stepPos.mul(8.0)).sub(origin).mul(invDirCells).toVar();
+          If(brickExit.x.lessThan(brickExit.y).and(brickExit.x.lessThan(brickExit.z)), () => {
+            t.assign(brickExit.x);
+            cell.x.assign(
+              brickLo.x.add(select(stepSign.x.greaterThan(0.0), float(8.0), float(-1.0))),
+            );
+            cell.y.assign(clamp(floor(origin.y.add(dirCells.y.mul(t))), brickLo.y, brickHi.y));
+            cell.z.assign(clamp(floor(origin.z.add(dirCells.z.mul(t))), brickLo.z, brickHi.z));
           })
-          .Else(() => {
-            t.assign(tMax.z);
-            tMax.z.addAssign(tDelta.z);
-            cell.z.addAssign(stepSign.z);
+            .ElseIf(brickExit.y.lessThan(brickExit.z), () => {
+              t.assign(brickExit.y);
+              cell.y.assign(
+                brickLo.y.add(select(stepSign.y.greaterThan(0.0), float(8.0), float(-1.0))),
+              );
+              cell.x.assign(clamp(floor(origin.x.add(dirCells.x.mul(t))), brickLo.x, brickHi.x));
+              cell.z.assign(clamp(floor(origin.z.add(dirCells.z.mul(t))), brickLo.z, brickHi.z));
+            })
+            .Else(() => {
+              t.assign(brickExit.z);
+              cell.z.assign(
+                brickLo.z.add(select(stepSign.z.greaterThan(0.0), float(8.0), float(-1.0))),
+              );
+              cell.x.assign(clamp(floor(origin.x.add(dirCells.x.mul(t))), brickLo.x, brickHi.x));
+              cell.y.assign(clamp(floor(origin.y.add(dirCells.y.mul(t))), brickLo.y, brickHi.y));
+            });
+          tMax.assign(cell.add(stepPos).sub(origin).mul(invDirCells));
+        }).Else(() => {
+          const tExit = min(min(tMax.x, tMax.y), min(tMax.z, tEnd)).toVar();
+          const texel = ivec3(cell.add(volume.pageOffset)).toVar();
+          const sigma = texture3DLoad(page.extinction, texel).x.toVar();
+          If(sigma.greaterThan(0.0), () => {
+            const cellRadiance = texture3DLoad(page.lighting, texel).xyz.toVar();
+            const radStart = cellRadiance.toVar();
+            const radEnd = cellRadiance.toVar();
+            If(isLitVolume, () => {
+              radStart.assign(evalSmoothAt(t, cellRadiance));
+              radEnd.assign(evalSmoothAt(tExit, cellRadiance));
+            });
+            const segLen = max(tExit.sub(t), float(1e-6));
+            const frontEnd = min(tExit, splitDist);
+            const frontLength = max(frontEnd.sub(t), float(0.0));
+            const backStart = max(t, splitDist);
+            const backLength = max(tExit.sub(backStart), float(0.0));
+            If(frontLength.greaterThan(0.0), () => {
+              const fracEnd = frontEnd.sub(t).div(segLen);
+              const rEnd = mix(radStart, radEnd, fracEnd);
+              integrateSegment(radStart, rEnd, sigma, frontLength, frontColor, frontThrough);
+            });
+            If(backLength.greaterThan(0.0), () => {
+              const fracStart = backStart.sub(t).div(segLen);
+              const rStart = mix(radStart, radEnd, fracStart);
+              integrateSegment(rStart, radEnd, sigma, backLength, backColor, backThrough);
+            });
           });
+          If(
+            frontThrough
+              .lessThan(MIN_TRANSMITTANCE)
+              .or(tExit.greaterThanEqual(splitDist).and(backThrough.lessThan(MIN_TRANSMITTANCE))),
+            () => {
+              Break();
+            },
+          );
+
+          If(tMax.x.lessThan(tMax.y).and(tMax.x.lessThan(tMax.z)), () => {
+            t.assign(tMax.x);
+            tMax.x.addAssign(tDelta.x);
+            cell.x.addAssign(stepSign.x);
+          })
+            .ElseIf(tMax.y.lessThan(tMax.z), () => {
+              t.assign(tMax.y);
+              tMax.y.addAssign(tDelta.y);
+              cell.y.addAssign(stepSign.y);
+            })
+            .Else(() => {
+              t.assign(tMax.z);
+              tMax.z.addAssign(tDelta.z);
+              cell.z.addAssign(stepSign.z);
+            });
+        });
       });
     });
 

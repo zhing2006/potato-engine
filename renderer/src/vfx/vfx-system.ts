@@ -5,10 +5,15 @@ import { ConnectivityField, ConnectivityService } from './connectivity-field.ts'
 import { PARTICLE_CELL_SIZES, type ParticleInstance } from './particle-renderer.ts';
 import {
   effectBoxOrigin,
+  effectDuration,
+  effectLayers,
   evaluateCurve,
   evaluateGradient,
+  layerDuration,
   type Vec3Tuple,
   type VfxEffectDefinition,
+  type VfxLayerDefinition,
+  type VfxParticles,
 } from './vfx-types.ts';
 import type { VolumeGrowthParams, VolumeRequest } from './volume-renderer.ts';
 
@@ -18,9 +23,14 @@ export const MAX_DRAWN_VOLUMES = 32;
 const LIGHT_MERGE_METERS = 2;
 /** Longest an effect light may reach: it casts shadows, and every surface in range traces a ray toward it. */
 const MAX_EFFECT_LIGHT_RANGE = 6;
-/** Spacing of the points a block's path is checked for walls at, in meters. */
+/** Spacing of the points a ballistic block's path is checked for walls at, in meters. */
 const PARTICLE_PATH_STEP = 0.04;
 const PARTICLE_PATH_MAX_CHECKS = 24;
+/** Fixed step size for simulated particles (bounce, settle, turbulence), matching 120 Hz. */
+const PARTICLE_SIM_STEP = 1 / 120;
+const PARTICLE_SIM_MAX_STEPS = 720;
+const VOXEL_SIZE = 1 / INV_VOXEL_SIZE;
+const TAU = Math.PI * 2;
 
 export interface VfxPlayOptions {
   /** World point the effect is played at. */
@@ -31,15 +41,15 @@ export interface VfxPlayOptions {
   seed?: number;
   /** Time on the effect clock (see `VfxSystem.update`) the effect starts at; default the current time. */
   startTime?: number;
-  /** Albedo used instead of the definition's (dust takes the colour of the surface it was knocked off). */
+  /** Albedo used by layers that request the struck surface's colour (dust and stone chips). */
   albedo?: Vec3Tuple;
 }
 
 /** The world the effects play in. */
 export interface VfxWorld {
   /**
-   * Voxels of the static world: blocks vanish in its solid voxels, and volumes that grow through connected air
-   * are held back by them and refilled where they change.
+   * Voxels of the static world: blocks interact with its solid voxels, and volumes that grow through connected
+   * air are held back by them and refilled where they change.
    */
   volume: VoxelVolume;
 }
@@ -52,20 +62,69 @@ export interface VfxFrame {
   lights: readonly LocalLight[];
 }
 
+export interface VfxBoxDescription {
+  originCell: Vec3Tuple;
+  dims: Vec3Tuple;
+  cellSize: number;
+  startTime: number;
+}
+
 interface ParticleState {
   x0: number;
   y0: number;
   z0: number;
+  vx0: number;
+  vy0: number;
+  vz0: number;
+  /** Current simulated state (used when bounce, settle or turbulence is active). */
+  x: number;
+  y: number;
+  z: number;
   vx: number;
   vy: number;
   vz: number;
+  /** Age relative to layer start when this particle spawns. */
+  spawnAge: number;
   life: number;
-  /** Age at which it hit a wall; Infinity while it has not. */
+  seedPhase: number;
+  /** Age (relative to spawnAge) at which a kill-mode ballistic particle hit a wall; Infinity while alive. */
   deathAge: number;
-  /** Age up to which its path has been checked for walls. */
-  checkedAge: number;
+  /** Particle-local age up to which path/simulation has advanced. */
+  simAge: number;
+  /** Completed fixed 120 Hz simulation steps. */
+  simSteps: number;
+  settled: boolean;
+  dead: boolean;
   instance: ParticleInstance;
   color: [number, number, number];
+  trailInstances: ParticleInstance[];
+  trailColors: Array<[number, number, number]>;
+}
+
+interface ParticleLayerState {
+  burst: ParticleState[];
+  /** Live stream particles, or null for already-expired indices still inside the lookback window. */
+  stream: Map<number, ParticleState | null>;
+  lastAge: number;
+}
+
+interface ActiveLayer {
+  readonly index: number;
+  readonly volumeId: number;
+  definition: VfxLayerDefinition;
+  position: [number, number, number];
+  direction: [number, number, number];
+  seed: number;
+  delay: number;
+  duration: number;
+  particles: ParticleLayerState | null;
+  request: VolumeRequest | null;
+  growth: { field: ConnectivityField; params: VolumeGrowthParams | null } | null;
+  readonly center: [number, number, number];
+  readonly extent: [number, number, number];
+  readonly noiseOffset: [number, number, number];
+  boxRadius: number;
+  boxCenter: [number, number, number];
 }
 
 interface ActiveEffect {
@@ -76,29 +135,22 @@ interface ActiveEffect {
   seed: number;
   startTime: number;
   albedo: Vec3Tuple | null;
-  /** How long it lasts on the clock; Infinity for one that loops. */
   duration: number;
-  particles: ParticleState[] | null;
-  request: VolumeRequest | null;
-  /** Set for a volume that grows through connected air. */
-  growth: { field: ConnectivityField; params: VolumeGrowthParams | null } | null;
-  /** The request's shape centre, shape extent and noise offset, updated in place every frame. */
-  readonly center: [number, number, number];
-  readonly extent: [number, number, number];
-  readonly noiseOffset: [number, number, number];
-  boxRadius: number;
-  boxCenter: [number, number, number];
+  /** Single-cycle duration in seconds when a compound effect loops its finite child layers (0 otherwise). */
+  cycleDuration: number;
+  layers: ActiveLayer[];
 }
 
 /**
- * Plays effects: works out, frame by frame, the volumes, blocks and lights of each effect from its definition
- * and its age on the effect clock. The clock is whatever the host makes it; a game uses its simulation's time
- * (ticks plus the interpolation factor), so every machine shows an effect the same at the same tick. Blocks
- * move on the client only and vanish when they enter a solid voxel of the static world.
+ * Plays effects: works out, frame by frame, the volumes, blocks and lights of each effect (single-layer or
+ * compound) from its definition and its age on the effect clock. The clock is whatever the host makes it; a game
+ * uses its simulation's time (ticks plus the interpolation factor), so every machine shows an effect the same at
+ * the same tick. Blocks move on the client only and interact with solid voxels of the static world.
  */
 export class VfxSystem {
   private readonly effects = new Map<number, ActiveEffect>();
   private nextHandle = 1;
+  private nextVolumeId = 1;
   private time = 0;
   private readonly volumes: VolumeRequest[] = [];
   private readonly particleLists: ParticleInstance[][] = PARTICLE_CELL_SIZES.map(() => []);
@@ -121,88 +173,75 @@ export class VfxSystem {
     const handle = this.nextHandle++;
     const seed = (options.seed ?? handle * 0x9e3779b1) >>> 0;
     const dir = normalize(options.direction ?? [0, 1, 0]);
-    const lifetime = definition.lifetime;
-    let duration = lifetime.loop ? Number.POSITIVE_INFINITY : lifetime.seconds;
-    let particles: ParticleState[] | null = null;
-    if (definition.kind === 'particles' && definition.particles) {
-      particles = spawnParticles(definition, options.position, dir, seed);
-      duration = Math.max(0, ...particles.map((p) => p.life));
-    }
-    const cell = definition.cellSize;
-    const origin = effectBoxOrigin(definition, options.position);
-    const size = definition.size;
+    const startTime = options.startTime ?? this.time;
+    const albedo = options.albedo ?? null;
+    const layerDefs = effectLayers(definition);
+    const layers = layerDefs.map((layerDef, index) =>
+      this.createLayer(layerDef, index, options.position, dir, seed, albedo),
+    );
     const effect: ActiveEffect = {
       handle,
       definition,
       position: [...options.position],
       direction: dir,
       seed,
-      startTime: options.startTime ?? this.time,
-      albedo: options.albedo ?? null,
-      duration,
-      particles,
-      request: null,
-      growth: null,
-      center: [0, 0, 0],
-      extent: [0, 0, 0],
-      noiseOffset: [0, 0, 0],
-      boxRadius: 0.5 * cell * Math.hypot(size[0], size[1], size[2]),
-      boxCenter: [
-        (origin[0] + size[0] / 2) * cell,
-        (origin[1] + size[1] / 2) * cell,
-        (origin[2] + size[2] / 2) * cell,
-      ],
+      startTime,
+      albedo,
+      duration: effectDuration(definition),
+      cycleDuration: compoundCycleDuration(definition),
+      layers,
     };
-    if (definition.kind === 'volume') {
-      effect.request = createRequest(effect, origin);
-      const grow = definition.growByConnectivity;
-      if (grow && cell === 0.1) {
-        const seed: [number, number, number] = [
-          Math.floor(options.position[0] * INV_VOXEL_SIZE) - origin[0],
-          Math.floor(options.position[1] * INV_VOXEL_SIZE) - origin[1],
-          Math.floor(options.position[2] * INV_VOXEL_SIZE) - origin[2],
-        ];
-        const field = new ConnectivityField(
-          origin,
-          [size[0], size[1], size[2]],
-          seed,
-          Math.ceil(grow.maxSteps * CONNECTIVITY_UNITS_PER_CELL),
-        );
-        effect.growth = { field, params: null };
-      }
-    }
     this.effects.set(handle, effect);
     return handle;
   }
 
   /**
    * Swaps the definition of a playing effect, for a viewer tuning it as it plays. Returns false, changing
-   * nothing, when the change needs the effect started over: another kind, cell size, box, growth or blocks.
+   * nothing, when the change needs the effect started over (layer list changed, box resized, particles rebuilt).
    */
   setDefinition(handle: number, definition: VfxEffectDefinition): boolean {
     const effect = this.effects.get(handle);
     if (!effect) return false;
-    const old = effect.definition;
-    if (old === definition) return true;
+    if (effect.definition === definition) return true;
+    const nextLayers = effectLayers(definition);
+    if (nextLayers.length !== effect.layers.length) return false;
+
     const mid: Vec3Tuple = [0.5, 0.5, 0.5];
-    const same = (a: Vec3Tuple, b: Vec3Tuple) => a[0] === b[0] && a[1] === b[1] && a[2] === b[2];
-    const oldGrow = old.growByConnectivity;
-    const grow = definition.growByConnectivity;
-    if (
-      definition.kind !== 'volume' ||
-      old.kind !== 'volume' ||
-      old.cellSize !== definition.cellSize ||
-      !same(old.size, definition.size) ||
-      !same(old.origin ?? mid, definition.origin ?? mid) ||
-      Boolean(oldGrow) !== Boolean(grow) ||
-      (oldGrow && grow && oldGrow.maxSteps !== grow.maxSteps)
-    ) {
-      return false;
+    const zero: Vec3Tuple = [0, 0, 0];
+    const same3 = (a: Vec3Tuple, b: Vec3Tuple) => a[0] === b[0] && a[1] === b[1] && a[2] === b[2];
+
+    for (let i = 0; i < nextLayers.length; i++) {
+      const old = effect.layers[i].definition;
+      const next = nextLayers[i];
+      if (old.kind !== next.kind) return false;
+      if ((old.delay ?? 0) !== (next.delay ?? 0)) return false;
+      if (!same3(old.offset ?? zero, next.offset ?? zero)) return false;
+      if (next.kind === 'volume') {
+        const oldGrow = old.growByConnectivity;
+        const grow = next.growByConnectivity;
+        if (
+          (old.cellSize ?? 0.1) !== (next.cellSize ?? 0.1) ||
+          !same3(old.size ?? [1, 1, 1], next.size ?? [1, 1, 1]) ||
+          !same3(old.origin ?? mid, next.origin ?? mid) ||
+          Boolean(oldGrow) !== Boolean(grow) ||
+          (oldGrow && grow && oldGrow.maxSteps !== grow.maxSteps)
+        ) {
+          return false;
+        }
+      } else if (next.kind === 'particles') {
+        if ((old.cellSize ?? 0.05) !== (next.cellSize ?? 0.05)) return false;
+        if (old.particles !== next.particles) return false;
+      }
     }
+
     effect.definition = definition;
-    effect.duration = definition.lifetime.loop
-      ? Number.POSITIVE_INFINITY
-      : definition.lifetime.seconds;
+    effect.duration = effectDuration(definition);
+    effect.cycleDuration = compoundCycleDuration(definition);
+    for (let i = 0; i < nextLayers.length; i++) {
+      const layer = effect.layers[i];
+      layer.definition = nextLayers[i];
+      layer.duration = layerDuration(nextLayers[i]);
+    }
     return true;
   }
 
@@ -215,19 +254,27 @@ export class VfxSystem {
     for (const effect of this.effects.values()) this.drop(effect);
   }
 
-  /** Box, start and age of a playing effect, for a viewer; null once it has ended. */
-  describe(
-    handle: number,
-  ): { originCell: Vec3Tuple; dims: Vec3Tuple; cellSize: number; startTime: number } | null {
+  /** Boxes of all enabled volume layers of a playing effect, for a viewer; empty once it has ended. */
+  describeBoxes(handle: number): VfxBoxDescription[] {
     const effect = this.effects.get(handle);
-    if (!effect) return null;
-    const def = effect.definition;
-    return {
-      originCell: effectBoxOrigin(def, effect.position),
-      dims: def.size,
-      cellSize: def.cellSize,
-      startTime: effect.startTime,
-    };
+    if (!effect) return [];
+    const boxes: VfxBoxDescription[] = [];
+    for (const layer of effect.layers) {
+      const def = layer.definition;
+      if (def.enabled === false || def.kind !== 'volume' || !def.size) continue;
+      boxes.push({
+        originCell: effectBoxOrigin(def, layer.position),
+        dims: def.size,
+        cellSize: def.cellSize ?? 0.1,
+        startTime: effect.startTime + layer.delay,
+      });
+    }
+    return boxes;
+  }
+
+  /** Box, start and age of the first volume layer of a playing effect, for a viewer; null once it has ended. */
+  describe(handle: number): VfxBoxDescription | null {
+    return this.describeBoxes(handle)[0] ?? null;
   }
 
   dispose(): void {
@@ -238,8 +285,81 @@ export class VfxSystem {
     this.connectivity.dispose();
   }
 
+  private createLayer(
+    layerDef: VfxLayerDefinition,
+    index: number,
+    effectPos: Vec3Tuple,
+    effectDir: [number, number, number],
+    effectSeed: number,
+    albedo: Vec3Tuple | null,
+  ): ActiveLayer {
+    const offset = layerDef.offset ?? [0, 0, 0];
+    const position: [number, number, number] = [
+      effectPos[0] + offset[0],
+      effectPos[1] + offset[1],
+      effectPos[2] + offset[2],
+    ];
+    const dir = layerDef.particles?.direction ? normalize(layerDef.particles.direction) : effectDir;
+    const seed = mixSeed(effectSeed, index + 1);
+    const cell = layerDef.cellSize ?? (layerDef.kind === 'particles' ? 0.05 : 0.1);
+    const size = layerDef.size ?? [1, 1, 1];
+    const origin = effectBoxOrigin({ cellSize: cell, size, origin: layerDef.origin }, position);
+
+    const layer: ActiveLayer = {
+      index,
+      volumeId: this.nextVolumeId++,
+      definition: layerDef,
+      position,
+      direction: dir,
+      seed,
+      delay: Math.max(0, layerDef.delay ?? 0),
+      duration: layerDuration(layerDef),
+      particles: null,
+      request: null,
+      growth: null,
+      center: [0, 0, 0],
+      extent: [0, 0, 0],
+      noiseOffset: [0, 0, 0],
+      boxRadius: 0.5 * cell * Math.hypot(size[0], size[1], size[2]),
+      boxCenter: [
+        (origin[0] + size[0] / 2) * cell,
+        (origin[1] + size[1] / 2) * cell,
+        (origin[2] + size[2] / 2) * cell,
+      ],
+    };
+
+    if (layerDef.kind === 'volume') {
+      layer.request = createRequest(layer, origin, albedo);
+      const grow = layerDef.growByConnectivity;
+      if (grow && cell === 0.1) {
+        const seedCell: [number, number, number] = [
+          Math.floor(position[0] * INV_VOXEL_SIZE) - origin[0],
+          Math.floor(position[1] * INV_VOXEL_SIZE) - origin[1],
+          Math.floor(position[2] * INV_VOXEL_SIZE) - origin[2],
+        ];
+        const field = new ConnectivityField(
+          origin,
+          [size[0], size[1], size[2]],
+          seedCell,
+          Math.ceil(grow.maxSteps * CONNECTIVITY_UNITS_PER_CELL),
+        );
+        layer.growth = { field, params: null };
+      }
+    } else if (layerDef.kind === 'particles' && layerDef.particles) {
+      layer.particles = {
+        burst: spawnBurstParticles(layerDef.particles, position, dir, seed),
+        stream: new Map(),
+        lastAge: -1,
+      };
+    }
+
+    return layer;
+  }
+
   private drop(effect: ActiveEffect): void {
-    if (effect.growth) effect.growth.field.disposed = true;
+    for (const layer of effect.layers) {
+      if (layer.growth) layer.growth.field.disposed = true;
+    }
     this.effects.delete(effect.handle);
   }
 
@@ -259,19 +379,23 @@ export class VfxSystem {
       changed = this.edits!.take();
     }
     for (const effect of this.effects.values()) {
-      const field = effect.growth?.field;
-      if (!field) continue;
-      if (all || (changed && field.overlapsBricks(changed))) {
-        if (!field.dirty) field.changeAge = Math.max(0, time - effect.startTime);
-        field.dirty = true;
+      for (const layer of effect.layers) {
+        const field = layer.growth?.field;
+        if (!field) continue;
+        if (all || (changed && field.overlapsBricks(changed))) {
+          if (!field.dirty) field.changeAge = Math.max(0, time - effect.startTime - layer.delay);
+          field.dirty = true;
+        }
+        if (layer.definition.enabled !== false && field.dirty && field.pendingJob === 0) {
+          this.connectivity.request(field, volume);
+        }
       }
-      if (field.dirty && field.pendingJob === 0) this.connectivity.request(field, volume);
     }
   }
 
   /**
    * Advances to `time` on the effect clock and returns what to draw. Effects past their end are dropped;
-   * blocks are checked against `isSolid` along the path they moved since the last check.
+   * blocks interact with `isSolid` of the static world.
    */
   update(time: number, cameraPos: Vec3Tuple, world: VfxWorld): VfxFrame {
     this.time = time;
@@ -281,36 +405,58 @@ export class VfxSystem {
     this.volumes.length = 0;
     for (const list of this.particleLists) list.length = 0;
     const lightSources: Array<{ light: LocalLight; weight: number }> = [];
-    const candidates: Array<{ effect: ActiveEffect; priority: number }> = [];
+    const candidates: Array<{ layer: ActiveLayer; priority: number }> = [];
 
     for (const effect of this.effects.values()) {
-      let age = time - effect.startTime;
-      if (age > effect.duration) {
+      const effectAge = time - effect.startTime;
+      if (effectAge > effect.duration) {
         this.drop(effect);
         continue;
       }
-      if (age < 0) continue;
-      const def = effect.definition;
-      if (def.lifetime.loop && def.lifetime.seconds > 0) age %= def.lifetime.seconds;
-      const t = def.lifetime.seconds > 0 ? Math.min(1, age / def.lifetime.seconds) : 1;
+      if (effectAge < 0) continue;
 
-      if (effect.request) {
-        updateRequest(effect, age, t);
-        if (effect.growth && !updateGrowth(effect, age)) continue;
-        const distance = Math.max(
-          0.5,
-          Math.hypot(
-            effect.boxCenter[0] - cameraPos[0],
-            effect.boxCenter[1] - cameraPos[1],
-            effect.boxCenter[2] - cameraPos[2],
-          ) - effect.boxRadius,
-        );
-        candidates.push({ effect, priority: effect.boxRadius / distance });
-      }
-      if (effect.particles) this.updateParticles(effect, age, isSolid);
-      if (def.light) {
-        const light = effectLight(effect, age, t);
-        if (light) lightSources.push(light);
+      for (const layer of effect.layers) {
+        const def = layer.definition;
+        if (def.enabled === false) continue;
+        const layerClock =
+          effect.cycleDuration > 0 && !def.lifetime.loop
+            ? effectAge % effect.cycleDuration
+            : effectAge;
+        const localAge = layerClock - layer.delay;
+        if (localAge < 0 || localAge > layer.duration) continue;
+
+        const lifeSeconds = def.lifetime.seconds;
+        const curveAge = def.lifetime.loop && lifeSeconds > 0 ? localAge % lifeSeconds : localAge;
+        const t = lifeSeconds > 0 ? Math.min(1, curveAge / lifeSeconds) : 1;
+
+        if (layer.request) {
+          // Keep noise scrolling continuously on unwrapped localAge so looping volumes never pop at wrap
+          updateRequest(layer, localAge, t, effect.albedo);
+          if (
+            layer.growth &&
+            !updateGrowth(layer, localAge, Math.max(0, effectAge - layer.delay))
+          ) {
+            continue;
+          }
+          if (layer.request.density > 0) {
+            const distance = Math.max(
+              0.5,
+              Math.hypot(
+                layer.boxCenter[0] - cameraPos[0],
+                layer.boxCenter[1] - cameraPos[1],
+                layer.boxCenter[2] - cameraPos[2],
+              ) - layer.boxRadius,
+            );
+            candidates.push({ layer, priority: layer.boxRadius / distance });
+          }
+        }
+        if (layer.particles && def.particles) {
+          this.updateParticleLayer(layer, localAge, effect.albedo, isSolid);
+        }
+        if (def.light) {
+          const light = layerLight(layer, localAge, t);
+          if (light) lightSources.push(light);
+        }
       }
     }
 
@@ -319,29 +465,108 @@ export class VfxSystem {
       candidates.sort((a, b) => b.priority - a.priority);
       candidates.length = MAX_DRAWN_VOLUMES;
     }
-    for (const { effect } of candidates) this.volumes.push(effect.request!);
+    for (const { layer } of candidates) this.volumes.push(layer.request!);
 
     mergeLights(lightSources, this.lights);
     return { volumes: this.volumes, particles: this.particleLists, lights: this.lights };
   }
 
-  private updateParticles(
-    effect: ActiveEffect,
-    age: number,
+  private updateParticleLayer(
+    layer: ActiveLayer,
+    localAge: number,
+    surfaceAlbedo: Vec3Tuple | null,
     isSolid: (x: number, y: number, z: number) => boolean,
   ): void {
-    const def = effect.definition;
+    const def = layer.definition;
     const spec = def.particles!;
-    const sizeIndex = PARTICLE_CELL_SIZES.indexOf(def.cellSize);
+    const cell = def.cellSize ?? 0.05;
+    const sizeIndex = PARTICLE_CELL_SIZES.indexOf(cell);
     const list = this.particleLists[Math.max(0, sizeIndex)];
-    const cell = def.cellSize;
+    const state = layer.particles!;
+
+    for (const p of state.burst) {
+      this.stepAndEmitParticle(p, localAge, spec, cell, surfaceAlbedo, isSolid, list);
+    }
+
+    const rate = spec.rate ?? 0;
+    if (rate > 0) {
+      if (localAge < state.lastAge - 1e-6) state.stream.clear();
+      state.lastAge = localAge;
+      const emitEnd = def.lifetime.loop ? localAge : Math.min(localAge, def.lifetime.seconds);
+      const maxIndex = Math.floor(emitEnd * rate);
+      const minIndex = Math.max(0, Math.floor((localAge - spec.life[1]) * rate) - 1);
+      for (const k of state.stream.keys()) {
+        if (k < minIndex || k > maxIndex) state.stream.delete(k);
+      }
+      for (let k = minIndex; k <= maxIndex; k++) {
+        let entry = state.stream.get(k);
+        if (entry === undefined) {
+          const spawnAge = k / rate;
+          const created = createParticle(
+            spec,
+            layer.position,
+            layer.direction,
+            spawnAge,
+            mulberry32(mixSeed(layer.seed, k + 0x1000)),
+          );
+          if (localAge >= created.spawnAge + created.life) {
+            state.stream.set(k, null);
+            continue;
+          }
+          state.stream.set(k, created);
+          entry = created;
+        }
+        if (entry === null) continue;
+        if (localAge >= entry.spawnAge + entry.life) {
+          state.stream.set(k, null);
+          continue;
+        }
+        this.stepAndEmitParticle(entry, localAge, spec, cell, surfaceAlbedo, isSolid, list);
+      }
+    }
+  }
+
+  private stepAndEmitParticle(
+    p: ParticleState,
+    localAge: number,
+    spec: VfxParticles,
+    cell: number,
+    surfaceAlbedo: Vec3Tuple | null,
+    isSolid: (x: number, y: number, z: number) => boolean,
+    list: ParticleInstance[],
+  ): void {
+    const age = localAge - p.spawnAge;
+    if (age < 0 || age >= p.life) return;
+
+    const collision = spec.collision ?? 'kill';
+    const hasSim =
+      collision !== 'kill' || Boolean(spec.turbulence && spec.turbulence.amplitude > 0);
     const g = spec.gravity;
     const k = Math.max(0, spec.drag);
-    for (const p of effect.particles!) {
-      if (age >= p.life || age >= p.deathAge) continue;
-      // Check the path moved along since the last frame, so a fast block does not pass through a thin wall
-      if (age > p.checkedAge) {
-        const from = p.checkedAge;
+
+    let px: number;
+    let py: number;
+    let pz: number;
+    let vx: number;
+    let vy: number;
+    let vz: number;
+
+    if (hasSim) {
+      if (age < p.simAge - 1e-6) resetParticle(p);
+      if (p.dead) return;
+      simulateParticleTo(p, age, spec, isSolid);
+      if (p.dead) return;
+      px = p.x;
+      py = p.y;
+      pz = p.z;
+      vx = p.vx;
+      vy = p.vy;
+      vz = p.vz;
+    } else {
+      if (age < p.simAge - 1e-6) resetParticle(p);
+      if (age >= p.deathAge) return;
+      if (age > p.simAge) {
+        const from = p.simAge;
         positionAt(p, from, g, k, _from);
         positionAt(p, age, g, k, _to);
         const span = Math.hypot(_to[0] - _from[0], _to[1] - _from[1], _to[2] - _from[2]);
@@ -363,33 +588,119 @@ export class VfxSystem {
             break;
           }
         }
-        p.checkedAge = age;
-        if (age >= p.deathAge) continue;
+        p.simAge = age;
+        if (age >= p.deathAge) return;
       }
       positionAt(p, age, g, k, _at);
-      const life = age / p.life;
-      evaluateGradient(spec.color, life, p.color);
-      const inst = p.instance;
-      inst.x = (Math.floor(_at[0] / cell) + 0.5) * cell;
-      inst.y = (Math.floor(_at[1] / cell) + 0.5) * cell;
-      inst.z = (Math.floor(_at[2] / cell) + 0.5) * cell;
-      inst.glow = Math.max(0, evaluateCurve(spec.emissive, life));
-      list.push(inst);
+      velocityAt(p, age, g, k, _vel);
+      px = _at[0];
+      py = _at[1];
+      pz = _at[2];
+      vx = _vel[0];
+      vy = _vel[1];
+      vz = _vel[2];
+    }
+
+    const life = age / p.life;
+    if (spec.useSurfaceAlbedo && surfaceAlbedo) {
+      p.color[0] = surfaceAlbedo[0];
+      p.color[1] = surfaceAlbedo[1];
+      p.color[2] = surfaceAlbedo[2];
+    } else {
+      evaluateGradient(spec.color, life, p.color, spec.colorSteps);
+    }
+
+    const headCx = Math.floor(px / cell);
+    const headCy = Math.floor(py / cell);
+    const headCz = Math.floor(pz / cell);
+    const glow = Math.max(0, evaluateCurve(spec.emissive, life));
+    const inst = p.instance;
+    inst.x = (headCx + 0.5) * cell;
+    inst.y = (headCy + 0.5) * cell;
+    inst.z = (headCz + 0.5) * cell;
+    inst.glow = glow;
+    list.push(inst);
+
+    const trail = spec.trail;
+    if (trail && trail.length > 0 && !p.settled) {
+      const speed = Math.hypot(vx, vy, vz);
+      if (speed > 0.35) {
+        const count = Math.min(6, Math.round(trail.length));
+        const fade = trail.fade ?? 0.55;
+        let prevCx = headCx;
+        let prevCy = headCy;
+        let prevCz = headCz;
+        let fadeMul = 1;
+        for (let s = 1; s <= count; s++) {
+          const dtBack = s * trail.stepSeconds;
+          const tx = px - vx * dtBack;
+          const ty = py - vy * dtBack;
+          const tz = pz - vz * dtBack;
+          const cx = Math.floor(tx / cell);
+          const cy = Math.floor(ty / cell);
+          const cz = Math.floor(tz / cell);
+          fadeMul *= fade;
+          if (cx === prevCx && cy === prevCy && cz === prevCz) continue;
+          if (
+            isSolid(
+              Math.floor(tx * INV_VOXEL_SIZE),
+              Math.floor(ty * INV_VOXEL_SIZE),
+              Math.floor(tz * INV_VOXEL_SIZE),
+            )
+          ) {
+            break;
+          }
+          prevCx = cx;
+          prevCy = cy;
+          prevCz = cz;
+          const tColor = p.trailColors[s - 1];
+          if (spec.useSurfaceAlbedo && surfaceAlbedo) {
+            tColor[0] = surfaceAlbedo[0];
+            tColor[1] = surfaceAlbedo[1];
+            tColor[2] = surfaceAlbedo[2];
+          } else {
+            evaluateGradient(spec.color, Math.min(1, life + s * 0.14), tColor, spec.colorSteps);
+          }
+          const tInst = p.trailInstances[s - 1];
+          tInst.x = (cx + 0.5) * cell;
+          tInst.y = (cy + 0.5) * cell;
+          tInst.z = (cz + 0.5) * cell;
+          tInst.glow = glow * fadeMul;
+          list.push(tInst);
+        }
+      }
     }
   }
 }
 
-function createRequest(effect: ActiveEffect, origin: [number, number, number]): VolumeRequest {
-  const def = effect.definition;
+function resolveVolumeAlbedo(def: VfxLayerDefinition, surfaceAlbedo: Vec3Tuple | null): Vec3Tuple {
+  if (def.color?.gradient) {
+    // Glowing volumes without an explicit albedo stay pure emissive (zero lighting overhead); setting
+    // `color.albedo` alongside `gradient` enables hybrid fire-to-smoke lighting in the same volume.
+    return def.color.albedo ?? [0, 0, 0];
+  }
+  return def.color?.useSurfaceAlbedo && surfaceAlbedo
+    ? surfaceAlbedo
+    : (def.color?.albedo ?? [0.8, 0.8, 0.8]);
+}
+
+function createRequest(
+  layer: ActiveLayer,
+  origin: [number, number, number],
+  surfaceAlbedo: Vec3Tuple | null,
+): VolumeRequest {
+  const def = layer.definition;
+  const cellSize = def.cellSize ?? 0.1;
+  const size = def.size ?? [1, 1, 1];
   return {
-    id: effect.handle,
-    cellSize: def.cellSize,
+    id: layer.volumeId,
+    cellSize,
     originCell: origin,
-    dims: [...def.size],
+    dims: [...size],
     shape: {
       type: def.shape?.type ?? 'sphere',
-      center: effect.center,
-      extent: effect.extent,
+      center: layer.center,
+      extent: layer.extent,
       up: normalize(def.shape?.up ?? [0, 1, 0]),
       softness: def.shape?.softness ?? 0.2,
     },
@@ -397,18 +708,23 @@ function createRequest(effect: ActiveEffect, origin: [number, number, number]): 
       frequency: def.noise?.frequency ?? 1,
       octaves: def.noise?.octaves ?? 1,
       strength: def.noise?.strength ?? 0,
-      offset: effect.noiseOffset,
+      offset: layer.noiseOffset,
+      warp: def.noise?.warp ?? 0,
+      shapeWarp: def.noise?.shapeWarp ?? 0,
+      shapeWarpScale: def.noise?.shapeWarpScale ?? 0.75,
+      densityFloor: def.noise?.densityFloor ?? 0,
     },
-    seed: effect.seed,
+    seed: layer.seed,
     density: 1,
     extinction: def.extinction ?? 4,
-    albedo: effect.albedo ?? def.color?.albedo ?? [0.8, 0.8, 0.8],
+    albedo: resolveVolumeAlbedo(def, surfaceAlbedo),
     glow: def.color?.gradient
       ? {
           gradient: def.color.gradient,
           brightness: def.color.brightness ?? 1,
           temperature: 1,
           heightFalloff: def.color.heightFalloff ?? 0,
+          steps: def.color.steps ?? 0,
         }
       : null,
     selfShadow: def.selfShadow === true,
@@ -416,12 +732,17 @@ function createRequest(effect: ActiveEffect, origin: [number, number, number]): 
 }
 
 /**
- * Brings an effect's volume to its state at `age` (`t` the share of its life gone by). Everything is read from
+ * Brings a volume layer to its state at `age` (`t` the share of its life gone by). Everything is read from
  * the definition again, so a viewer can swap it while the effect plays.
  */
-function updateRequest(effect: ActiveEffect, age: number, t: number): void {
-  const def = effect.definition;
-  const r = effect.request!;
+function updateRequest(
+  layer: ActiveLayer,
+  age: number,
+  t: number,
+  surfaceAlbedo: Vec3Tuple | null,
+): void {
+  const def = layer.definition;
+  const r = layer.request!;
   const lifetime = def.lifetime;
   r.shape.type = def.shape?.type ?? 'sphere';
   r.shape.up = normalize(def.shape?.up ?? [0, 1, 0]);
@@ -429,29 +750,48 @@ function updateRequest(effect: ActiveEffect, age: number, t: number): void {
   r.noise.frequency = def.noise?.frequency ?? 1;
   r.noise.octaves = def.noise?.octaves ?? 1;
   r.noise.strength = def.noise?.strength ?? 0;
+  r.noise.warp = def.noise?.warp ?? 0;
+  r.noise.shapeWarp = def.noise?.shapeWarp ?? 0;
+  r.noise.shapeWarpScale = def.noise?.shapeWarpScale ?? 0.75;
+  r.noise.densityFloor = def.noise?.densityFloor ?? 0;
   r.extinction = def.extinction ?? 4;
-  r.albedo = effect.albedo ?? def.color?.albedo ?? [0.8, 0.8, 0.8];
+  r.albedo = resolveVolumeAlbedo(def, surfaceAlbedo);
   r.selfShadow = def.selfShadow === true;
   const gradient = def.color?.gradient;
   if (!gradient) r.glow = null;
   else {
-    r.glow ??= { gradient, brightness: 1, temperature: 1, heightFalloff: 0 };
+    r.glow ??= { gradient, brightness: 1, temperature: 1, heightFalloff: 0, steps: 0 };
     r.glow.gradient = gradient;
     r.glow.brightness = def.color?.brightness ?? 1;
     r.glow.heightFalloff = def.color?.heightFalloff ?? 0;
+    r.glow.steps = def.color?.steps ?? 0;
   }
   const scale = Math.max(0, evaluateCurve(lifetime.size, t));
   const shape = def.shape;
   const size = shape?.size ?? [1, 1, 1];
   const center = shape?.center ?? [0, 0, 0];
-  const { extent, noiseOffset: offset } = effect;
-  effect.center[0] = effect.position[0] + center[0];
-  effect.center[1] = effect.position[1] + center[1];
-  effect.center[2] = effect.position[2] + center[2];
+  const drift = shape?.drift;
+  const driftAmt = drift
+    ? lifetime.drift && lifetime.drift.length > 0
+      ? evaluateCurve(lifetime.drift, t)
+      : t
+    : 0;
+  const { extent, noiseOffset: offset } = layer;
+  layer.center[0] = layer.position[0] + center[0] + (drift ? drift[0] * driftAmt : 0);
+  layer.center[1] = layer.position[1] + center[1] + (drift ? drift[1] * driftAmt : 0);
+  layer.center[2] = layer.position[2] + center[2] + (drift ? drift[2] * driftAmt : 0);
   if (r.shape.type === 'sphere') {
     extent[0] = size[0] * scale;
     extent[1] = 0;
     extent[2] = 0;
+  } else if (r.shape.type === 'ring') {
+    extent[0] = size[0] * scale;
+    extent[1] = size[1] * Math.max(0.25, Math.sqrt(scale));
+    extent[2] = (size[2] > 0 ? size[2] : size[1]) * Math.max(0.25, Math.sqrt(scale));
+  } else if (r.shape.type === 'plume') {
+    extent[0] = size[0] * scale;
+    extent[1] = size[1] * scale;
+    extent[2] = (size[2] > 0 ? size[2] : size[0] * 0.55) * scale;
   } else {
     extent[0] = size[0] * scale;
     extent[1] = size[1] * scale;
@@ -466,48 +806,48 @@ function updateRequest(effect: ActiveEffect, age: number, t: number): void {
 }
 
 /**
- * Moves a growing volume's front on to `age`: fast at first, slowing as it nears `maxSteps`. False while its
- * box has not been filled yet, when it is not drawn.
+ * Moves a growing volume's front on to `frontAge` (per-cycle) while keeping `params.age` on the continuous
+ * clock `fadeAge` shared with `syncWorld()` connectivity timestamps. False until the box has been filled.
  */
-function updateGrowth(effect: ActiveEffect, age: number): boolean {
-  const growth = effect.growth!;
+function updateGrowth(layer: ActiveLayer, frontAge: number, fadeAge: number): boolean {
+  const growth = layer.growth!;
   const data = growth.field.data;
-  const spec = effect.definition.growByConnectivity;
+  const spec = layer.definition.growByConnectivity;
   if (!data || !spec) return false;
-  const x = spec.growSeconds > 0 ? Math.min(1, age / spec.growSeconds) : 1;
+  const x = spec.growSeconds > 0 ? Math.min(1, frontAge / spec.growSeconds) : 1;
   const front = spec.maxSteps * (1 - (1 - x) * (1 - x));
   growth.params ??= { data, front: 0, softness: 1, age: 0, fadeInSeconds: 1 };
   const params = growth.params;
   params.data = data;
   params.front = front;
   params.softness = Math.max(0.5, spec.frontSoftness);
-  params.age = age;
+  params.age = fadeAge;
   params.fadeInSeconds = Math.max(0.01, spec.fadeInSeconds);
-  effect.request!.growth = params;
+  layer.request!.growth = params;
   return true;
 }
 
-function effectLight(
-  effect: ActiveEffect,
+function layerLight(
+  layer: ActiveLayer,
   age: number,
   t: number,
 ): { light: LocalLight; weight: number } | null {
-  const def = effect.definition;
+  const def = layer.definition;
   const spec = def.light!;
   let gain = Math.max(0, evaluateCurve(def.lifetime.brightness, t));
   if (spec.flicker && spec.flicker.amplitude > 0) {
-    const wobble = smoothNoise1d(age * spec.flicker.speed, effect.seed) * 2 - 1;
+    const wobble = smoothNoise1d(age * spec.flicker.speed, layer.seed) * 2 - 1;
     gain *= Math.max(0, 1 + spec.flicker.amplitude * wobble);
   }
-  if (spec.intensity <= 0) return null;
+  if (spec.intensity <= 0 || gain <= 0) return null;
   const offset = spec.offset ?? def.shape?.center ?? [0, 0, 0];
   return {
     light: {
       type: 'point',
       positionMeters: [
-        effect.position[0] + offset[0],
-        effect.position[1] + offset[1],
-        effect.position[2] + offset[2],
+        layer.position[0] + offset[0],
+        layer.position[1] + offset[1],
+        layer.position[2] + offset[2],
       ],
       color: spec.color,
       intensity: spec.intensity,
@@ -571,8 +911,6 @@ function mergeLights(
       out.push(first);
       continue;
     }
-    // The merged light's colour and intensity are those of the sum at full brightness, so they hold still while
-    // the lights flicker (a change to either resets the GI history); only its gain carries the flicker
     const scale = full > 0 ? 1 / full : 0;
     out.push({
       type: 'point',
@@ -586,45 +924,252 @@ function mergeLights(
   }
 }
 
-function spawnParticles(
-  definition: VfxEffectDefinition,
+function spawnBurstParticles(
+  spec: VfxParticles,
   position: Vec3Tuple,
   direction: [number, number, number],
   seed: number,
 ): ParticleState[] {
-  const spec = definition.particles!;
   const random = mulberry32(seed);
-  // Basis around the throwing direction
+  const out: ParticleState[] = [];
+  const delayMin = spec.delay ? spec.delay[0] : 0;
+  const delaySpan = spec.delay ? Math.max(0, spec.delay[1] - spec.delay[0]) : 0;
+  for (let i = 0; i < spec.count; i++) {
+    const spawnAge = delayMin + delaySpan * random();
+    out.push(createParticle(spec, position, direction, spawnAge, random));
+  }
+  return out;
+}
+
+function createParticle(
+  spec: VfxParticles,
+  position: Vec3Tuple,
+  direction: [number, number, number],
+  spawnAge: number,
+  random: () => number,
+): ParticleState {
   const [dx, dy, dz] = direction;
   const helper: [number, number, number] = Math.abs(dy) < 0.9 ? [0, 1, 0] : [1, 0, 0];
   const u = normalize(cross(helper, direction));
   const v = cross(direction, u);
   const cosSpread = Math.cos((Math.min(180, Math.max(0, spec.spreadDeg)) * Math.PI) / 180);
-  const out: ParticleState[] = [];
-  for (let i = 0; i < spec.count; i++) {
-    const cosTheta = 1 - random() * (1 - cosSpread);
-    const sinTheta = Math.sqrt(Math.max(0, 1 - cosTheta * cosTheta));
-    const phi = random() * Math.PI * 2;
-    const a = Math.cos(phi) * sinTheta;
-    const b = Math.sin(phi) * sinTheta;
-    const speed = spec.speed[0] + (spec.speed[1] - spec.speed[0]) * random();
-    const life = spec.life[0] + (spec.life[1] - spec.life[0]) * random();
-    const color: [number, number, number] = [0, 0, 0];
-    out.push({
-      x0: position[0],
-      y0: position[1],
-      z0: position[2],
-      vx: (u[0] * a + v[0] * b + dx * cosTheta) * speed,
-      vy: (u[1] * a + v[1] * b + dy * cosTheta) * speed,
-      vz: (u[2] * a + v[2] * b + dz * cosTheta) * speed,
-      life,
-      deathAge: Number.POSITIVE_INFINITY,
-      checkedAge: 0,
-      color,
-      instance: { x: 0, y: 0, z: 0, color, glow: 0 },
-    });
+
+  const cosTheta = 1 - random() * (1 - cosSpread);
+  const sinTheta = Math.sqrt(Math.max(0, 1 - cosTheta * cosTheta));
+  const phi = random() * TAU;
+  const a = Math.cos(phi) * sinTheta;
+  const b = Math.sin(phi) * sinTheta;
+  const speed = spec.speed[0] + (spec.speed[1] - spec.speed[0]) * random();
+  const life = spec.life[0] + (spec.life[1] - spec.life[0]) * random();
+
+  let ox = 0;
+  let oy = 0;
+  let oz = 0;
+  if (spec.spawnRadius) {
+    // Uniform-ish point inside ellipsoid
+    const r = Math.cbrt(random());
+    const theta = random() * TAU;
+    const z = random() * 2 - 1;
+    const xy = Math.sqrt(Math.max(0, 1 - z * z));
+    ox = r * xy * Math.cos(theta) * spec.spawnRadius[0];
+    oy = r * z * spec.spawnRadius[1];
+    oz = r * xy * Math.sin(theta) * spec.spawnRadius[2];
   }
-  return out;
+
+  const x0 = position[0] + ox;
+  const y0 = position[1] + oy;
+  const z0 = position[2] + oz;
+  const vx0 = (u[0] * a + v[0] * b + dx * cosTheta) * speed;
+  const vy0 = (u[1] * a + v[1] * b + dy * cosTheta) * speed;
+  const vz0 = (u[2] * a + v[2] * b + dz * cosTheta) * speed;
+
+  const color: [number, number, number] = [0, 0, 0];
+  const trailLen = spec.trail ? Math.min(6, Math.max(0, Math.round(spec.trail.length))) : 0;
+  const trailColors: Array<[number, number, number]> = [];
+  const trailInstances: ParticleInstance[] = [];
+  for (let i = 0; i < trailLen; i++) {
+    const tc: [number, number, number] = [0, 0, 0];
+    trailColors.push(tc);
+    trailInstances.push({ x: 0, y: 0, z: 0, color: tc, glow: 0 });
+  }
+
+  return {
+    x0,
+    y0,
+    z0,
+    vx0,
+    vy0,
+    vz0,
+    x: x0,
+    y: y0,
+    z: z0,
+    vx: vx0,
+    vy: vy0,
+    vz: vz0,
+    spawnAge,
+    life,
+    seedPhase: random() * TAU,
+    deathAge: Number.POSITIVE_INFINITY,
+    simAge: 0,
+    simSteps: 0,
+    settled: false,
+    dead: false,
+    color,
+    instance: { x: 0, y: 0, z: 0, color, glow: 0 },
+    trailInstances,
+    trailColors,
+  };
+}
+
+function resetParticle(p: ParticleState): void {
+  p.x = p.x0;
+  p.y = p.y0;
+  p.z = p.z0;
+  p.vx = p.vx0;
+  p.vy = p.vy0;
+  p.vz = p.vz0;
+  p.simAge = 0;
+  p.simSteps = 0;
+  p.deathAge = Number.POSITIVE_INFINITY;
+  p.settled = false;
+  p.dead = false;
+}
+
+function compoundCycleDuration(definition: VfxEffectDefinition): number {
+  if (definition.kind !== 'compound' || !definition.loop) return 0;
+  let maxEnd = definition.duration ?? 0;
+  for (const layer of definition.layers) {
+    if (layer.enabled === false) continue;
+    const dur = layerDuration(layer);
+    if (Number.isFinite(dur)) maxEnd = Math.max(maxEnd, (layer.delay ?? 0) + dur);
+  }
+  return maxEnd;
+}
+
+/** Walks every voxel entered along one axis from `from` to `to`, returning the first solid voxel or null. */
+function findSolidAlongAxis(
+  from: number,
+  to: number,
+  isSolidAt: (cell: number) => boolean,
+): number | null {
+  const start = Math.floor(from * INV_VOXEL_SIZE);
+  const end = Math.floor(to * INV_VOXEL_SIZE);
+  if (start === end) return isSolidAt(end) ? end : null;
+  const step = end > start ? 1 : -1;
+  for (let c = start + step; ; c += step) {
+    if (isSolidAt(c)) return c;
+    if (c === end) return null;
+  }
+}
+
+/** Clamps a coordinate to the open side just outside a struck voxel cell along the direction of motion. */
+function clampBeforeVoxel(from: number, to: number, hitCell: number): number {
+  const start = Math.floor(from * INV_VOXEL_SIZE);
+  if (start === hitCell) return from;
+  return to > from ? hitCell * VOXEL_SIZE - 1e-4 : (hitCell + 1) * VOXEL_SIZE + 1e-4;
+}
+
+/**
+ * Advances a simulated particle using exact fixed 120 Hz substeps with swept axis-separated voxel
+ * collision (bounce or settle) and optional 3D sinusoidal turbulence. Sub-step remainders accumulate
+ * until a full step elapses so trajectories stay identical across framerates and timeline scrubs.
+ */
+function simulateParticleTo(
+  p: ParticleState,
+  targetAge: number,
+  spec: VfxParticles,
+  isSolid: (x: number, y: number, z: number) => boolean,
+): void {
+  if (p.dead) return;
+  const dt = PARTICLE_SIM_STEP;
+  const targetSteps = Math.floor((targetAge + 1e-9) / dt);
+  const steps = Math.min(PARTICLE_SIM_MAX_STEPS, targetSteps - p.simSteps);
+  if (steps <= 0) return;
+
+  const g = spec.gravity;
+  const drag = Math.max(0, spec.drag);
+  const collision = spec.collision ?? 'kill';
+  const bounce = Math.min(1, Math.max(0, spec.bounce ?? 0.45));
+  const friction = Math.min(1, Math.max(0, spec.friction ?? 0.7));
+  const turbAmp = spec.turbulence?.amplitude ?? 0;
+  const turbFreq = (spec.turbulence?.frequency ?? 1) * TAU;
+
+  for (let s = 0; s < steps; s++) {
+    p.simSteps++;
+    p.simAge = p.simSteps * dt;
+    if (p.settled) continue;
+
+    let ax = -drag * p.vx;
+    let ay = -g - drag * p.vy;
+    let az = -drag * p.vz;
+    if (turbAmp > 0) {
+      const ph = p.simAge * turbFreq + p.seedPhase;
+      ax += Math.sin(ph) * turbAmp;
+      ay += Math.cos(ph * 1.37 + 1.1) * turbAmp * 0.35;
+      az += Math.cos(ph * 0.83 + 2.4) * turbAmp;
+    }
+
+    p.vx += ax * dt;
+    p.vy += ay * dt;
+    p.vz += az * dt;
+
+    // Swept axis-separated voxel collision so high-speed sparks never tunnel through 1-voxel walls
+    const pyCell = Math.floor(p.y * INV_VOXEL_SIZE);
+    const pzCell = Math.floor(p.z * INV_VOXEL_SIZE);
+    const nx = p.x + p.vx * dt;
+    const hitX = findSolidAlongAxis(p.x, nx, (cx) => isSolid(cx, pyCell, pzCell));
+    if (hitX !== null) {
+      if (collision === 'kill') {
+        p.dead = true;
+        return;
+      }
+      p.x = clampBeforeVoxel(p.x, nx, hitX);
+      p.vx = -p.vx * bounce;
+      p.vy *= friction;
+      p.vz *= friction;
+    } else {
+      p.x = nx;
+    }
+
+    const pxCell = Math.floor(p.x * INV_VOXEL_SIZE);
+    const ny = p.y + p.vy * dt;
+    const hitY = findSolidAlongAxis(p.y, ny, (cy) => isSolid(pxCell, cy, pzCell));
+    if (hitY !== null) {
+      if (collision === 'kill') {
+        p.dead = true;
+        return;
+      }
+      p.y = clampBeforeVoxel(p.y, ny, hitY);
+      if (collision === 'settle' && p.vy < 0 && Math.abs(p.vy) < 1.3) {
+        p.vx = 0;
+        p.vy = 0;
+        p.vz = 0;
+        p.settled = true;
+        continue;
+      }
+      p.vy = -p.vy * bounce;
+      p.vx *= friction;
+      p.vz *= friction;
+    } else {
+      p.y = ny;
+    }
+
+    const pyCellAfter = Math.floor(p.y * INV_VOXEL_SIZE);
+    const nz = p.z + p.vz * dt;
+    const hitZ = findSolidAlongAxis(p.z, nz, (cz) => isSolid(pxCell, pyCellAfter, cz));
+    if (hitZ !== null) {
+      if (collision === 'kill') {
+        p.dead = true;
+        return;
+      }
+      p.z = clampBeforeVoxel(p.z, nz, hitZ);
+      p.vz = -p.vz * bounce;
+      p.vx *= friction;
+      p.vy *= friction;
+    } else {
+      p.z = nz;
+    }
+  }
 }
 
 /**
@@ -633,23 +1178,57 @@ function spawnParticles(
  * not depend on the frame rate.
  */
 export function positionAt(
-  p: Pick<ParticleState, 'x0' | 'y0' | 'z0' | 'vx' | 'vy' | 'vz'>,
+  p: {
+    x0: number;
+    y0: number;
+    z0: number;
+    vx?: number;
+    vy?: number;
+    vz?: number;
+    vx0?: number;
+    vy0?: number;
+    vz0?: number;
+  },
+  age: number,
+  gravity: number,
+  drag: number,
+  out: [number, number, number],
+): [number, number, number] {
+  const vx = p.vx0 ?? p.vx ?? 0;
+  const vy = p.vy0 ?? p.vy ?? 0;
+  const vz = p.vz0 ?? p.vz ?? 0;
+  if (drag < 1e-4) {
+    out[0] = p.x0 + vx * age;
+    out[1] = p.y0 + vy * age - 0.5 * gravity * age * age;
+    out[2] = p.z0 + vz * age;
+    return out;
+  }
+  const decay = (1 - Math.exp(-drag * age)) / drag;
+  const terminal = -gravity / drag;
+  out[0] = p.x0 + vx * decay;
+  out[1] = p.y0 + terminal * age + (vy - terminal) * decay;
+  out[2] = p.z0 + vz * decay;
+  return out;
+}
+
+function velocityAt(
+  p: Pick<ParticleState, 'vx0' | 'vy0' | 'vz0'>,
   age: number,
   gravity: number,
   drag: number,
   out: [number, number, number],
 ): [number, number, number] {
   if (drag < 1e-4) {
-    out[0] = p.x0 + p.vx * age;
-    out[1] = p.y0 + p.vy * age - 0.5 * gravity * age * age;
-    out[2] = p.z0 + p.vz * age;
+    out[0] = p.vx0;
+    out[1] = p.vy0 - gravity * age;
+    out[2] = p.vz0;
     return out;
   }
-  const decay = (1 - Math.exp(-drag * age)) / drag;
+  const e = Math.exp(-drag * age);
   const terminal = -gravity / drag;
-  out[0] = p.x0 + p.vx * decay;
-  out[1] = p.y0 + terminal * age + (p.vy - terminal) * decay;
-  out[2] = p.z0 + p.vz * decay;
+  out[0] = p.vx0 * e;
+  out[1] = terminal + (p.vy0 - terminal) * e;
+  out[2] = p.vz0 * e;
   return out;
 }
 
@@ -661,11 +1240,15 @@ function smoothNoise1d(x: number, seed: number): number {
   return hash01(i, seed) * (1 - u) + hash01(i + 1, seed) * u;
 }
 
-function hash01(i: number, seed: number): number {
-  let h = (Math.imul(i | 0, 0x27d4eb2d) ^ Math.imul(seed | 0, 0x165667b1)) >>> 0;
+function mixSeed(seed: number, salt: number): number {
+  let h = (Math.imul(seed | 0, 0x27d4eb2d) ^ Math.imul(salt | 0, 0x165667b1)) >>> 0;
   h = Math.imul(h ^ (h >>> 15), 0x85ebca6b) >>> 0;
   h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35) >>> 0;
-  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+  return (h ^ (h >>> 16)) >>> 0;
+}
+
+function hash01(i: number, seed: number): number {
+  return mixSeed(seed, i) / 4294967296;
 }
 
 function mulberry32(seed: number): () => number {
@@ -691,3 +1274,4 @@ function cross(a: readonly number[], b: readonly number[]): [number, number, num
 const _from: [number, number, number] = [0, 0, 0];
 const _to: [number, number, number] = [0, 0, 0];
 const _at: [number, number, number] = [0, 0, 0];
+const _vel: [number, number, number] = [0, 0, 0];

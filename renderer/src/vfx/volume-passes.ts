@@ -1,8 +1,11 @@
 import {
   abs,
+  atan,
   attribute,
   Break,
   clamp,
+  cos,
+  cross,
   dot,
   exp,
   Fn,
@@ -21,9 +24,11 @@ import {
   mrt,
   normalize,
   positionGeometry,
+  pow,
   property,
   screenCoordinate,
   select,
+  sin,
   sqrt,
   texture3DLoad,
   textureLoad,
@@ -274,6 +279,7 @@ function fractalNoise(
  *   vertical half-height `extent.z`.
  * - `plume` (4): mushroom column joining a vertical stem (`extent.y` tall) and an oblate cap of horizontal
  *   radius `extent.x` and vertical half-height `extent.z` via smooth union.
+ * - `flame` (5): grounded teardrop crown ringed by leaping azimuthal flame tongues.
  */
 function shapeDensity(
   position: Node<'vec3'>,
@@ -289,7 +295,8 @@ function shapeDensity(
 
   const height = max(volume.shapeExtent.y, float(1e-4));
   const along = dot(rel, volume.shapeUp).toVar();
-  const radial = length(rel.sub(volume.shapeUp.mul(along))).toVar();
+  const perp = rel.sub(volume.shapeUp.mul(along)).toVar();
+  const radial = length(perp).toVar();
   const hFrac = clamp(along.div(height), float(0.0), float(1.0));
   const radius = mix(volume.shapeExtent.x, volume.shapeExtent.z, hFrac);
   const column = min(edge(radius.sub(radial)), min(edge(along), edge(height.sub(along))));
@@ -316,9 +323,47 @@ function shapeDensity(
   const dPlume = mix(dStem, dCap, hMix).sub(k.mul(hMix).mul(float(1.0).sub(hMix)));
   const plume = edge(dPlume.negate());
 
+  // Flame crown SDF: grounded teardrop belly ringed by sculpted, leaping azimuthal tongues
+  const helper = select(
+    abs(volume.shapeUp.y).lessThan(0.9),
+    vec3(0.0, 1.0, 0.0),
+    vec3(1.0, 0.0, 0.0),
+  );
+  const tangentX = normalize(cross(helper, volume.shapeUp)).toVar();
+  const tangentZ = cross(volume.shapeUp, tangentX).toVar();
+  const ang = atan(dot(perp, tangentZ), dot(perp, tangentX)).toVar();
+  const phase = volume.noiseOffset.y.mul(-1.45).add(volume.seed.mul(0.017)).toVar();
+  const waveA = sin(ang.mul(3.0).add(phase.mul(0.85)));
+  const waveB = cos(ang.mul(5.0).sub(phase.mul(1.3)).add(1.1));
+  const tongueWave = waveA.mul(0.58).add(waveB.mul(0.42)).toVar();
+  const leapGust = max(float(0.0), sin(ang.mul(2.0).add(phase.mul(1.75))).sub(0.32)).mul(0.5);
+  const baseR = max(volume.shapeExtent.x, float(1e-4));
+  const rOuter = clamp(radial.div(baseR), float(0.0), float(1.0));
+  const perimScale = clamp(
+    float(0.72).add(tongueWave.mul(0.32)).add(leapGust),
+    float(0.38),
+    float(1.24),
+  );
+  const localHeight = height
+    .mul(mix(float(0.96).add(leapGust.mul(0.42)), perimScale, rOuter.mul(0.9)))
+    .toVar();
+  const flameH = clamp(along.div(max(localHeight, float(1e-4))), float(0.0), float(1.0)).toVar();
+  // Smooth teardrop silhouette: fuller lower-mid belly tapering cleanly without a sudden shelf,
+  // with subtle azimuthal flutes that separate neighboring tongues as they climb.
+  const belly = mix(float(0.8), float(1.0), clamp(flameH.mul(4.5), float(0.0), float(1.0)));
+  const taper = pow(max(float(1.0).sub(flameH), float(0.0)), float(0.7));
+  const flute = float(1.0).add(
+    tongueWave.mul(0.22).mul(clamp(flameH.mul(2.4), float(0.0), float(1.0))),
+  );
+  const flameR = mix(volume.shapeExtent.z, baseR.mul(belly).mul(flute), taper);
+  const flameBaseCut = edge(along.mul(3.5).add(softness.mul(0.22)));
+  const flameTopCut = edge(localHeight.sub(along));
+  const flame = min(edge(flameR.sub(radial)), min(flameBaseCut, flameTopCut));
+
   const ringOrCol = select(volume.shapeType.greaterThan(2.5), ring, column);
-  const nonSphere = select(volume.shapeType.greaterThan(3.5), plume, ringOrCol);
-  return select(volume.shapeType.lessThan(0.5), sphere, nonSphere);
+  const plumeOrBelow = select(volume.shapeType.greaterThan(3.5), plume, ringOrCol);
+  const flameOrBelow = select(volume.shapeType.greaterThan(4.5), flame, plumeOrBelow);
+  return select(volume.shapeType.lessThan(0.5), sphere, flameOrBelow);
 }
 
 /**
@@ -415,12 +460,13 @@ export function createVolumeExtinctionComputeFn(
                 oct(sp.add(vec3(17.3, 6.1, 11.9)), 83),
                 oct(sp.add(vec3(4.9, 19.1, 7.3)), 97),
               ).toVar();
-              // Pointed cones (flames) stay anchored at the fuel base while whipping wider toward the tips
+              // Pointed cones and flame crowns stay anchored at the fuel base while whipping wider toward the tips
+              const isFlame = volume.shapeType.greaterThan(4.5);
               const isPointedCone = volume.shapeType
                 .greaterThan(1.5)
                 .and(volume.shapeType.lessThan(2.5))
                 .and(volume.shapeExtent.z.lessThan(volume.shapeExtent.x.mul(0.35)));
-              If(isPointedCone, () => {
+              If(isPointedCone.or(isFlame), () => {
                 const h = clamp(
                   dot(position.sub(volume.shapeCenter), volume.shapeUp).div(
                     max(volume.shapeExtent.y, float(1e-4)),
@@ -430,11 +476,38 @@ export function createVolumeExtinctionComputeFn(
                 );
                 const alongComp = volume.shapeUp.mul(dot(disp, volume.shapeUp));
                 const lateralComp = disp.sub(alongComp);
-                const lateralBoost = mix(float(0.28), float(1.35), h);
-                const verticalBoost = mix(float(0.2), float(0.85), h);
+                const lateralBoost = select(
+                  isFlame,
+                  mix(float(0.2), float(1.55), pow(h, float(0.85))),
+                  mix(float(0.28), float(1.35), h),
+                );
+                const verticalBoost = select(
+                  isFlame,
+                  mix(float(0.16), float(1.05), h),
+                  mix(float(0.2), float(0.85), h),
+                );
                 disp.assign(lateralComp.mul(lateralBoost).add(alongComp.mul(verticalBoost)));
               });
               shapePos.addAssign(disp.mul(volume.shapeWarp));
+            });
+            // Gentle quadratic draft sway for flame crowns: anchored at base, whipping smoothly at tips
+            If(volume.shapeType.greaterThan(4.5), () => {
+              const h = clamp(
+                dot(position.sub(volume.shapeCenter), volume.shapeUp).div(
+                  max(volume.shapeExtent.y, float(1e-4)),
+                ),
+                float(0.0),
+                float(1.15),
+              );
+              const swayTime = volume.noiseOffset.y.mul(-0.35).add(volume.seed.mul(0.031));
+              const swayX = valueNoise(vec3(swayTime, float(1.7), float(0.3)), seedU.add(uint(131)))
+                .mul(2.0)
+                .sub(1.0);
+              const swayZ = valueNoise(vec3(swayTime, float(5.3), float(2.9)), seedU.add(uint(149)))
+                .mul(2.0)
+                .sub(1.0);
+              const swayAmt = volume.shapeExtent.x.mul(0.4).mul(h).mul(h);
+              shapePos.addAssign(vec3(swayX, float(0.0), swayZ).mul(swayAmt));
             });
             const shape = shapeDensity(shapePos, volume).toVar();
             If(shape.greaterThan(0.0), () => {
@@ -517,13 +590,52 @@ export function createVolumeLightingComputeFn(
       If(hasGlow, () => {
         const sigma = texture3DLoad(page.extinction, texel).x;
         If(sigma.greaterThan(0.0).and(volume.temperatureScale.greaterThan(1e-4)), () => {
-          const above = max(dot(position.sub(volume.shapeCenter), volume.shapeUp), float(0.0));
-          const cooling = clamp(float(1.0).sub(above.mul(volume.heightFalloff)), 0.0, 1.0);
-          const rawTemp = clamp(
-            sigma.div(volume.extinction).mul(cooling).mul(volume.temperatureScale),
-            0.0,
-            1.0,
-          ).toVar();
+          const rawTemp = float(0.0).toVar();
+          If(volume.shapeType.greaterThan(4.5), () => {
+            // Concentric core-to-rim heat field for flame crowns: compact white-hot basal heart stepping
+            // cleanly through yellow, amber-gold and fiery orange to a vivid crimson rim and cool tips.
+            const rel = position.sub(volume.shapeCenter).toVar();
+            const hMax = max(volume.shapeExtent.y, float(1e-4));
+            const along = max(dot(rel, volume.shapeUp), float(0.0));
+            const radial = length(rel.sub(volume.shapeUp.mul(along)));
+            const hFrac = clamp(along.div(hMax), float(0.0), float(1.2));
+            const belly = mix(
+              float(0.8),
+              float(1.0),
+              clamp(hFrac.mul(4.5), float(0.0), float(1.0)),
+            );
+            const taper = pow(
+              max(float(1.0).sub(clamp(hFrac, float(0.0), float(1.0))), float(0.0)),
+              float(0.7),
+            );
+            const refR = max(
+              mix(volume.shapeExtent.z, volume.shapeExtent.x.mul(belly), taper),
+              float(0.08),
+            );
+            const rFrac = clamp(radial.div(refR), float(0.0), float(1.15));
+            const radialDrop = pow(rFrac, float(1.32)).mul(0.76);
+            const heightCool = pow(hFrac, float(0.82)).mul(
+              clamp(volume.heightFalloff.mul(hMax), float(0.42), float(1.15)),
+            );
+            const coreHeat = clamp(
+              float(1.0).sub(radialDrop).sub(heightCool),
+              float(0.0),
+              float(1.0),
+            );
+            const densityFrac = clamp(sigma.div(volume.extinction), float(0.0), float(1.0));
+            const blended = coreHeat.mul(0.8).add(densityFrac.mul(0.2));
+            rawTemp.assign(clamp(blended.mul(volume.temperatureScale), float(0.0), float(1.0)));
+          }).Else(() => {
+            const above = max(dot(position.sub(volume.shapeCenter), volume.shapeUp), float(0.0));
+            const cooling = clamp(float(1.0).sub(above.mul(volume.heightFalloff)), 0.0, 1.0);
+            rawTemp.assign(
+              clamp(
+                sigma.div(volume.extinction).mul(cooling).mul(volume.temperatureScale),
+                0.0,
+                1.0,
+              ),
+            );
+          });
           const temperature = rawTemp.toVar();
           If(volume.colorSteps.greaterThan(1.5), () => {
             const n = floor(volume.colorSteps.add(0.5));

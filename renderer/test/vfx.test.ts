@@ -608,5 +608,222 @@ describe.concurrent('Particle voxel collision, continuous streaming and brick cu
       softness: 0.05,
     });
     expect(brickIntersectsShape(tiltedRing, 0, 0, 0)).toBe(true);
+
+    // Flame crown includes leaping headroom up to 1.25x nominal height while culling far corners
+    const flame = baseReq(
+      {
+        type: 'flame',
+        center: [3.2, 0.4, 3.2],
+        extent: [0.45, 1.6, 0.03],
+        up: [0, 1, 0],
+        softness: 0.2,
+      },
+      0.3,
+    );
+    expect(brickIntersectsShape(flame, 4, 1, 4)).toBe(true);
+    expect(brickIntersectsShape(flame, 4, 3, 4)).toBe(true);
+    expect(brickIntersectsShape(flame, 0, 0, 0)).toBe(false);
+    expect(brickIntersectsShape(flame, 4, 7, 4)).toBe(false);
+  });
+
+  test('particles with flicker stay visible early in life and wink out intermittently near the end', () => {
+    const volume = new VoxelVolume({ sizeX: 16, sizeY: 16, sizeZ: 16 });
+    const vfx = new VfxSystem();
+    const def: VfxEffectDefinition = {
+      kind: 'compound',
+      layers: [
+        {
+          name: 'embers',
+          kind: 'particles',
+          cellSize: 0.05,
+          lifetime: { seconds: 2, size: [], density: [], brightness: [] },
+          particles: {
+            count: 1,
+            speed: [0.2, 0.2],
+            spreadDeg: 0,
+            direction: [0, 1, 0],
+            gravity: 0,
+            drag: 0,
+            flicker: true,
+            life: [1.0, 1.0],
+            color: [{ t: 0, color: [1, 0.6, 0.1] }],
+            emissive: [[0, 10]],
+          },
+        },
+      ],
+    };
+    vfx.play(def, { position: [0.8, 0.2, 0.8], startTime: 0, seed: 7 });
+
+    // Early life (0.1..0.65s): always emitted with full glow
+    for (let t = 0.1; t <= 0.65; t += 0.05) {
+      const list = vfx.update(t, [0, 1, 0], { volume }).particles[1];
+      expect(list).toHaveLength(1);
+      expect(list[0].glow).toBeCloseTo(10, 4);
+    }
+
+    // Final 22% (0.79..0.99s): blinks between visible and culled across the high-frequency phase
+    let visibleCount = 0;
+    let hiddenCount = 0;
+    for (let t = 0.79; t <= 0.99; t += 0.02) {
+      const list = vfx.update(t, [0, 1, 0], { volume }).particles[1];
+      if (list.length > 0) visibleCount++;
+      else hiddenCount++;
+    }
+    expect(visibleCount).toBeGreaterThan(0);
+    expect(hiddenCount).toBeGreaterThan(0);
+    vfx.dispose();
+  });
+
+  test('alignToDirection orients offsets, spawn spread, volume boxes and dust jets to floor, wall and ceiling normals while keeping world gravity', () => {
+    const impactDef: VfxEffectDefinition = {
+      kind: 'compound',
+      alignToDirection: true,
+      layers: [
+        {
+          name: 'dust',
+          kind: 'volume',
+          cellSize: 0.05,
+          size: [28, 28, 28],
+          origin: [0.5, 0.06, 0.5],
+          shape: {
+            type: 'cone',
+            center: [0, 0.02, 0],
+            drift: [0, 0.3, 0],
+            size: [0.16, 0.58, 0.38],
+            up: [0, 1, 0],
+            softness: 0.16,
+          },
+          noise: {
+            frequency: 3,
+            octaves: 2,
+            strength: 1,
+            scroll: [0, 0.6, 0],
+          },
+          color: { albedo: [0.3, 0.3, 0.3] },
+          extinction: 8,
+          lifetime: { seconds: 0.8, size: [], density: [], brightness: [] },
+        },
+        {
+          name: 'chips',
+          kind: 'particles',
+          cellSize: 0.05,
+          offset: [0, 0.08, 0],
+          lifetime: { seconds: 1.0, size: [], density: [], brightness: [] },
+          particles: {
+            count: 20,
+            spawnRadius: [0.06, 0.04, 0.06],
+            speed: [2.4, 5.5],
+            spreadDeg: 68,
+            gravity: 12,
+            drag: 0.8,
+            collision: 'settle',
+            bounce: 0.4,
+            friction: 0.7,
+            life: [0.8, 1.0],
+            color: [{ t: 0, color: [0.3, 0.2, 0.1] }],
+            emissive: [[0, 0]],
+          },
+        },
+        {
+          name: 'splinters',
+          kind: 'particles',
+          cellSize: 0.025,
+          offset: [0, 0.06, 0],
+          lifetime: { seconds: 0.8, size: [], density: [], brightness: [] },
+          particles: {
+            count: 10,
+            spawnRadius: [0.04, 0.025, 0.04],
+            speed: [2.0, 4.5],
+            spreadDeg: 60,
+            gravity: 10,
+            drag: 1.4,
+            collision: 'settle',
+            bounce: 0.45,
+            friction: 0.7,
+            life: [0.6, 0.8],
+            color: [{ t: 0, color: [0.45, 0.3, 0.15] }],
+            emissive: [[0, 0]],
+          },
+        },
+      ],
+    };
+
+    const cases: Array<{
+      name: string;
+      slab: [number, number, number, number, number, number];
+      hit: [number, number, number];
+      normal: [number, number, number];
+      axis: 0 | 1 | 2;
+      sign: 1 | -1;
+    }> = [
+      {
+        name: 'floor',
+        slab: [0, 0, 0, 47, 3, 47],
+        hit: [2.4, 0.4, 2.4],
+        normal: [0, 1, 0],
+        axis: 1,
+        sign: 1,
+      },
+      {
+        name: 'wall',
+        slab: [0, 0, 0, 3, 47, 47],
+        hit: [0.4, 2.4, 2.4],
+        normal: [1, 0, 0],
+        axis: 0,
+        sign: 1,
+      },
+      {
+        name: 'ceiling',
+        slab: [0, 44, 0, 47, 47, 47],
+        hit: [2.4, 4.4, 2.4],
+        normal: [0, -1, 0],
+        axis: 1,
+        sign: -1,
+      },
+    ];
+
+    for (const c of cases) {
+      const vol = new VoxelVolume({ sizeX: 48, sizeY: 48, sizeZ: 48 });
+      fillBox(vol, ...c.slab, 1);
+      const vfx = new VfxSystem();
+      vfx.play(impactDef, { position: c.hit, direction: c.normal, startTime: 0, seed: 1 });
+
+      let frame = vfx.update(0, [2.4, 2.4, 2.4], { volume: vol });
+      for (let step = 1; step <= 6; step++) {
+        frame = vfx.update(step / 60, [2.4, 2.4, 2.4], { volume: vol });
+      }
+
+      // All 20 medium chunks (0.05m) and 10 fine splinters (0.025m) stay alive and outside solid voxels
+      const chips = frame.particles[1];
+      const splinters = frame.particles[2];
+      expect(chips.length, `${c.name}: chip count`).toBe(20);
+      expect(splinters.length, `${c.name}: splinter count`).toBe(10);
+      for (const p of [...chips, ...splinters]) {
+        const vx = Math.floor(p.x * 10);
+        const vy = Math.floor(p.y * 10);
+        const vz = Math.floor(p.z * 10);
+        expect(vol.getVoxel(vx, vy, vz), `${c.name}: particle inside solid`).toBe(0);
+        // Must stay on the open-air side of the struck surface
+        expect((p[(['x', 'y', 'z'] as const)[c.axis]] - c.hit[c.axis]) * c.sign).toBeGreaterThan(0);
+      }
+
+      // Volume box, cone up axis, drifted center and scroll all point outward into open air
+      const dust = frame.volumes[0]!;
+      expect(dust.dims).toEqual([28, 28, 28]);
+      expect(dust.shape.up[c.axis]).toBeCloseTo(c.sign, 4);
+      expect((dust.shape.center[c.axis] - c.hit[c.axis]) * c.sign).toBeGreaterThan(0.04);
+      const boxMin = dust.originCell[c.axis] * dust.cellSize;
+      const boxMax = (dust.originCell[c.axis] + dust.dims[c.axis]) * dust.cellSize;
+      const openExtent = c.sign > 0 ? boxMax - c.hit[c.axis] : c.hit[c.axis] - boxMin;
+      expect(openExtent).toBeGreaterThan(1.2);
+
+      // Wall impact chips still arc downward under world -Y gravity over time
+      if (c.name === 'wall') {
+        const later = vfx.update(0.35, [2.4, 2.4, 2.4], { volume: vol }).particles[1];
+        const meanY = later.reduce((acc, p) => acc + p.y, 0) / later.length;
+        expect(meanY).toBeLessThan(c.hit[1] - 0.15);
+      }
+      vfx.dispose();
+    }
   });
 });

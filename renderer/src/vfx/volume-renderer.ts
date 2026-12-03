@@ -102,10 +102,10 @@ const BRICK_STALE = 2;
 
 /** The shape of a volume in world meters (see `VfxShape`; a cylinder is a cone of equal radii). */
 export interface VolumeShapeParams {
-  type: 'sphere' | 'cylinder' | 'cone' | 'ring' | 'plume';
+  type: 'sphere' | 'cylinder' | 'cone' | 'ring' | 'plume' | 'flame';
   center: Vec3Tuple;
   /**
-   * Sphere: radius in x. Cylinder/cone: foot radius in x, height in y, top radius in z.
+   * Sphere: radius in x. Cylinder/cone/flame: foot radius in x, height in y, top/tip radius in z.
    * Ring: major radius in x, radial tube half-width in y, vertical half-height in z.
    * Plume: cap horizontal radius in x, stem height in y, cap vertical half-height in z.
    */
@@ -238,6 +238,7 @@ const SHAPE_TYPE: Record<VolumeShapeParams['type'], number> = {
   cone: 2,
   ring: 3,
   plume: 4,
+  flame: 5,
 };
 
 /** Sets or clears one brick's occupancy bit in a page's `brickMask`; returns true if the word changed. */
@@ -1322,9 +1323,10 @@ const _hi = [0, 0, 0];
 const _shapeLo = [0, 0, 0];
 const _shapeHi = [0, 0, 0];
 
-/** Conservative outward expansion (meters) from `shapeWarp`, including pointed-cone tip whip. */
+/** Conservative outward expansion (meters) from `shapeWarp`, including flame and pointed-cone tip whip. */
 function shapeWarpPad(r: VolumeRequest): number {
   const sw = Math.max(0, r.noise.shapeWarp);
+  if (r.shape.type === 'flame') return sw * 1.55 + r.shape.extent[0] * 0.45;
   if (sw <= 0) return 0;
   const pointedCone = r.shape.type === 'cone' && r.shape.extent[2] < r.shape.extent[0] * 0.35;
   return sw * (pointedCone ? 1.4 : 1.05);
@@ -1368,8 +1370,9 @@ export function shapeCells(r: VolumeRequest, lo: number[], hi: number[]): void {
     }
     return;
   }
-  const radius = (type === 'cone' ? Math.max(extent[0], extent[2]) : extent[0]) + pad;
-  const height = type === 'sphere' ? 0 : extent[1];
+  const radius =
+    (type === 'cone' || type === 'flame' ? Math.max(extent[0], extent[2]) : extent[0]) + pad;
+  const height = type === 'sphere' ? 0 : type === 'flame' ? extent[1] * 1.25 : extent[1];
   for (let a = 0; a < 3; a++) {
     const ua = a === 0 ? ux : a === 1 ? uy : uz;
     const bot = center[a] - (type === 'sphere' ? 0 : ua * pad);
@@ -1477,13 +1480,13 @@ export function brickIntersectsShape(
     return withinAxisRadius(maxRadius);
   }
 
-  // Cylinder or cone along `up` from 0 to `height`
-  const height = extent[1];
+  // Cylinder, cone or flame along `up` from 0 to `height` (flames leap up to 1.25x nominal height)
+  const height = type === 'flame' ? extent[1] * 1.25 : extent[1];
   if (height <= 0 || alongMax < -pad || alongMin > height + pad) return false;
   const t0 = Math.min(1, Math.max(0, alongMin / height));
   const t1 = Math.min(1, Math.max(0, alongMax / height));
   const rFoot = extent[0];
-  const rTop = type === 'cone' ? extent[2] : rFoot;
+  const rTop = type === 'cone' || type === 'flame' ? extent[2] : rFoot;
   const maxRadius = Math.max(rFoot + (rTop - rFoot) * t0, rFoot + (rTop - rFoot) * t1) + pad;
   if (maxRadius <= 0) return false;
   return withinAxisRadius(maxRadius);

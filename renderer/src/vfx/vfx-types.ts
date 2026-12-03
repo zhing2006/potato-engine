@@ -8,8 +8,11 @@
 
 export type Vec3Tuple = readonly [number, number, number];
 
-/** Side of an effect's cells: the world's voxels, or half of one. */
+/** Side of a volume's cells: the world's voxels (0.1m), or half of one (0.05m). */
 export type VfxCellSize = 0.1 | 0.05;
+
+/** Side of a particle block: world voxel (0.1m), half (0.05m), or quarter (0.025m). */
+export type VfxParticleCellSize = VfxCellSize | 0.025;
 
 /**
  * A value over an effect's life: `[time, value]` keys with time from 0 (start) to 1 (end), in ascending order,
@@ -24,9 +27,11 @@ export interface VfxShape {
    * at the top. `ring`: a torus in the plane perpendicular to `up`, with major radius `size[0]`, radial tube
    * half-width `size[1]` and vertical half-height `size[2]` (defaults to `size[1]` when <= 0). `plume`: a
    * rising mushroom column smoothly joining a vertical stem (`size[1]` tall) and an oblate billowing cap of
-   * horizontal radius `size[0]` and vertical half-height `size[2]` (defaults to `0.55 * size[0]`).
+   * horizontal radius `size[0]` and vertical half-height `size[2]` (defaults to `0.55 * size[0]`). `flame`: a
+   * teardrop multi-tongue crown standing on `center` along `up`, with base radius `size[0]`, peak height
+   * `size[1]`, tip radius `size[2]`, leaping peripheral tongues, and a concentric core-to-rim heat field.
    */
-  type: 'sphere' | 'cylinder' | 'cone' | 'ring' | 'plume';
+  type: 'sphere' | 'cylinder' | 'cone' | 'ring' | 'plume' | 'flame';
   /** Where the shape sits at t = 0, relative to the point the layer is played at. */
   center: Vec3Tuple;
   /** Displacement added to `center` over the layer's lifetime (modulated by `lifetime.drift`). */
@@ -171,6 +176,8 @@ export interface VfxParticles {
   colorSteps?: number;
   /** When true, multiplies or replaces the block colour with the albedo passed to `VfxSystem.play`. */
   useSurfaceAlbedo?: boolean;
+  /** When true, particles twinkle and wink out rapidly during the final 30% of their life (embers). */
+  flicker?: boolean;
   /** How strongly a block glows in its colour over its life; 0 is no glow. */
   emissive: VfxCurve;
 }
@@ -190,8 +197,7 @@ export interface VfxConnectivityGrowth {
   fadeInSeconds: number;
 }
 
-/** A single playable layer: one volume, one particle emitter, or one standalone point light. */
-export interface VfxLayerDefinition {
+interface VfxLayerBase {
   /** Human-readable label shown in the viewer. */
   name?: string;
   /** Mutes the layer when false (handy while tuning in the viewer). */
@@ -200,9 +206,11 @@ export interface VfxLayerDefinition {
   delay?: number;
   /** Offset from the effect's play position, in meters (default [0, 0, 0]). */
   offset?: Vec3Tuple;
-  /** `volume`: cells of a participating medium. `particles`: solid blocks. `light`: point light only. */
-  kind: 'volume' | 'particles' | 'light';
-  cellSize?: VfxCellSize;
+  /**
+   * When true, interprets offsets, volume box/shape/scroll and particle spawn spread in a local frame whose +Y
+   * aligns with the play `direction` (e.g. struck surface normal), while particle gravity remains world-down.
+   */
+  alignToDirection?: boolean;
   /** Cells of the volume's bounding box (required when `kind === 'volume'`). */
   size?: Vec3Tuple;
   /** Where in the box the layer's origin lies, as a share of its size (default: the middle). */
@@ -220,18 +228,25 @@ export interface VfxLayerDefinition {
   growByConnectivity?: VfxConnectivityGrowth;
 }
 
+/** A single playable layer: one volume (`0.1 | 0.05`), one particle emitter (`0.1 | 0.05 | 0.025`), or one light. */
+export type VfxLayerDefinition =
+  | (VfxLayerBase & { kind: 'volume'; cellSize?: VfxCellSize })
+  | (VfxLayerBase & { kind: 'particles'; cellSize?: VfxParticleCellSize })
+  | (VfxLayerBase & { kind: 'light'; cellSize?: VfxCellSize });
+
 /** A single-layer effect definition (kept compatible with existing standalone definitions). */
-export interface VfxSingleEffectDefinition extends VfxLayerDefinition {
-  kind: 'volume' | 'particles' | 'light';
-  cellSize: VfxCellSize;
-  size: Vec3Tuple;
-}
+export type VfxSingleEffectDefinition =
+  | (VfxLayerBase & { kind: 'volume'; cellSize: VfxCellSize; size: Vec3Tuple })
+  | (VfxLayerBase & { kind: 'particles'; cellSize: VfxParticleCellSize; size: Vec3Tuple })
+  | (VfxLayerBase & { kind: 'light'; cellSize: VfxCellSize; size: Vec3Tuple });
 
 /** A choreographed effect made of multiple timed volume, particle and light layers. */
 export interface VfxCompoundEffectDefinition {
   kind: 'compound';
   /** When true, the whole effect loops (every layer runs on its own loop or wraps with `duration`). */
   loop?: boolean;
+  /** Default `alignToDirection` for all layers of this effect (individual layers may override). */
+  alignToDirection?: boolean;
   /** Optional explicit duration in seconds; omitted uses the longest enabled layer. */
   duration?: number;
   layers: readonly VfxLayerDefinition[];

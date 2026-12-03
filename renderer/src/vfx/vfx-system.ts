@@ -15,6 +15,7 @@ import {
   type VfxLayerDefinition,
   type VfxParticles,
 } from './vfx-types.ts';
+import { GROWTH_SLOT_DIMS } from './volume-atlas.ts';
 import type { VolumeGrowthParams, VolumeRequest } from './volume-renderer.ts';
 
 /** Most effect volumes drawn at once; past it the ones looking smallest on screen are left out. */
@@ -108,12 +109,20 @@ interface ParticleLayerState {
   lastAge: number;
 }
 
+/** Right-handed orthonormal basis aligning local +Y with an effect's play direction. */
+interface DirectionBasis {
+  readonly right: [number, number, number];
+  readonly up: [number, number, number];
+  readonly forward: [number, number, number];
+}
+
 interface ActiveLayer {
   readonly index: number;
   readonly volumeId: number;
   definition: VfxLayerDefinition;
   position: [number, number, number];
   direction: [number, number, number];
+  basis: DirectionBasis | null;
   seed: number;
   delay: number;
   duration: number;
@@ -177,7 +186,15 @@ export class VfxSystem {
     const albedo = options.albedo ?? null;
     const layerDefs = effectLayers(definition);
     const layers = layerDefs.map((layerDef, index) =>
-      this.createLayer(layerDef, index, options.position, dir, seed, albedo),
+      this.createLayer(
+        layerDef,
+        layerAlignsToDirection(definition, layerDef),
+        index,
+        options.position,
+        dir,
+        seed,
+        albedo,
+      ),
     );
     const effect: ActiveEffect = {
       handle,
@@ -214,6 +231,9 @@ export class VfxSystem {
       const old = effect.layers[i].definition;
       const next = nextLayers[i];
       if (old.kind !== next.kind) return false;
+      if ((effect.layers[i].basis !== null) !== layerAlignsToDirection(definition, next)) {
+        return false;
+      }
       if ((old.delay ?? 0) !== (next.delay ?? 0)) return false;
       if (!same3(old.offset ?? zero, next.offset ?? zero)) return false;
       if (next.kind === 'volume') {
@@ -261,11 +281,11 @@ export class VfxSystem {
     const boxes: VfxBoxDescription[] = [];
     for (const layer of effect.layers) {
       const def = layer.definition;
-      if (def.enabled === false || def.kind !== 'volume' || !def.size) continue;
+      if (def.enabled === false || def.kind !== 'volume' || !layer.request) continue;
       boxes.push({
-        originCell: effectBoxOrigin(def, layer.position),
-        dims: def.size,
-        cellSize: def.cellSize ?? 0.1,
+        originCell: layer.request.originCell,
+        dims: layer.request.dims,
+        cellSize: layer.request.cellSize,
         startTime: effect.startTime + layer.delay,
       });
     }
@@ -287,23 +307,45 @@ export class VfxSystem {
 
   private createLayer(
     layerDef: VfxLayerDefinition,
+    aligned: boolean,
     index: number,
     effectPos: Vec3Tuple,
     effectDir: [number, number, number],
     effectSeed: number,
     albedo: Vec3Tuple | null,
   ): ActiveLayer {
-    const offset = layerDef.offset ?? [0, 0, 0];
+    const basis = aligned ? buildDirectionBasis(effectDir) : null;
+    const rawOffset = layerDef.offset ?? [0, 0, 0];
+    const offset = basis ? rotateByBasis(basis, rawOffset) : rawOffset;
     const position: [number, number, number] = [
       effectPos[0] + offset[0],
       effectPos[1] + offset[1],
       effectPos[2] + offset[2],
     ];
-    const dir = layerDef.particles?.direction ? normalize(layerDef.particles.direction) : effectDir;
+    const dir = layerDef.particles?.direction
+      ? normalize(
+          basis ? rotateByBasis(basis, layerDef.particles.direction) : layerDef.particles.direction,
+        )
+      : effectDir;
     const seed = mixSeed(effectSeed, index + 1);
     const cell = layerDef.cellSize ?? (layerDef.kind === 'particles' ? 0.05 : 0.1);
-    const size = layerDef.size ?? [1, 1, 1];
-    const origin = effectBoxOrigin({ cellSize: cell, size, origin: layerDef.origin }, position);
+    const rawSize = layerDef.size ?? [1, 1, 1];
+    const { origin, dims } = basis
+      ? orientedVolumeBox(
+          cell,
+          rawSize,
+          layerDef.origin ?? [0.5, 0.5, 0.5],
+          position,
+          basis,
+          Boolean(layerDef.growByConnectivity),
+        )
+      : {
+          origin: effectBoxOrigin(
+            { cellSize: cell, size: rawSize, origin: layerDef.origin },
+            position,
+          ),
+          dims: [rawSize[0], rawSize[1], rawSize[2]] as [number, number, number],
+        };
 
     const layer: ActiveLayer = {
       index,
@@ -311,6 +353,7 @@ export class VfxSystem {
       definition: layerDef,
       position,
       direction: dir,
+      basis,
       seed,
       delay: Math.max(0, layerDef.delay ?? 0),
       duration: layerDuration(layerDef),
@@ -320,16 +363,16 @@ export class VfxSystem {
       center: [0, 0, 0],
       extent: [0, 0, 0],
       noiseOffset: [0, 0, 0],
-      boxRadius: 0.5 * cell * Math.hypot(size[0], size[1], size[2]),
+      boxRadius: 0.5 * cell * Math.hypot(dims[0], dims[1], dims[2]),
       boxCenter: [
-        (origin[0] + size[0] / 2) * cell,
-        (origin[1] + size[1] / 2) * cell,
-        (origin[2] + size[2] / 2) * cell,
+        (origin[0] + dims[0] / 2) * cell,
+        (origin[1] + dims[1] / 2) * cell,
+        (origin[2] + dims[2] / 2) * cell,
       ],
     };
 
     if (layerDef.kind === 'volume') {
-      layer.request = createRequest(layer, origin, albedo);
+      layer.request = createRequest(layer, origin, dims, albedo);
       const grow = layerDef.growByConnectivity;
       if (grow && cell === 0.1) {
         const seedCell: [number, number, number] = [
@@ -339,7 +382,7 @@ export class VfxSystem {
         ];
         const field = new ConnectivityField(
           origin,
-          [size[0], size[1], size[2]],
+          dims,
           seedCell,
           Math.ceil(grow.maxSteps * CONNECTIVITY_UNITS_PER_CELL),
         );
@@ -347,7 +390,7 @@ export class VfxSystem {
       }
     } else if (layerDef.kind === 'particles' && layerDef.particles) {
       layer.particles = {
-        burst: spawnBurstParticles(layerDef.particles, position, dir, seed),
+        burst: spawnBurstParticles(layerDef.particles, position, dir, basis, seed),
         stream: new Map(),
         lastAge: -1,
       };
@@ -501,13 +544,20 @@ export class VfxSystem {
       for (let k = minIndex; k <= maxIndex; k++) {
         let entry = state.stream.get(k);
         if (entry === undefined) {
-          const spawnAge = k / rate;
+          const slotRng = mulberry32(mixSeed(layer.seed, k + 0x1000));
+          // Deterministic per-slot jitter breaks metronomic spawning while keeping timeline scrubbing exact
+          const spawnAge = (k + slotRng()) / rate;
+          if (!def.lifetime.loop && spawnAge > def.lifetime.seconds) {
+            state.stream.set(k, null);
+            continue;
+          }
           const created = createParticle(
             spec,
             layer.position,
             layer.direction,
+            layer.basis,
             spawnAge,
-            mulberry32(mixSeed(layer.seed, k + 0x1000)),
+            slotRng,
           );
           if (localAge >= created.spawnAge + created.life) {
             state.stream.set(k, null);
@@ -602,6 +652,10 @@ export class VfxSystem {
     }
 
     const life = age / p.life;
+    if (spec.flicker && life > 0.72) {
+      const wink = Math.sin(age * 38 + p.seedPhase);
+      if (life > 0.78 && wink < -0.15) return;
+    }
     if (spec.useSurfaceAlbedo && surfaceAlbedo) {
       p.color[0] = surfaceAlbedo[0];
       p.color[1] = surfaceAlbedo[1];
@@ -613,7 +667,10 @@ export class VfxSystem {
     const headCx = Math.floor(px / cell);
     const headCy = Math.floor(py / cell);
     const headCz = Math.floor(pz / cell);
-    const glow = Math.max(0, evaluateCurve(spec.emissive, life));
+    let glow = Math.max(0, evaluateCurve(spec.emissive, life));
+    if (spec.flicker && life > 0.7) {
+      glow *= 0.55 + 0.45 * Math.max(0, Math.sin(age * 38 + p.seedPhase));
+    }
     const inst = p.instance;
     inst.x = (headCx + 0.5) * cell;
     inst.y = (headCy + 0.5) * cell;
@@ -687,21 +744,22 @@ function resolveVolumeAlbedo(def: VfxLayerDefinition, surfaceAlbedo: Vec3Tuple |
 function createRequest(
   layer: ActiveLayer,
   origin: [number, number, number],
+  dims: [number, number, number],
   surfaceAlbedo: Vec3Tuple | null,
 ): VolumeRequest {
   const def = layer.definition;
   const cellSize = def.cellSize ?? 0.1;
-  const size = def.size ?? [1, 1, 1];
+  const rawUp = def.shape?.up ?? [0, 1, 0];
   return {
     id: layer.volumeId,
     cellSize,
     originCell: origin,
-    dims: [...size],
+    dims: [...dims],
     shape: {
       type: def.shape?.type ?? 'sphere',
       center: layer.center,
       extent: layer.extent,
-      up: normalize(def.shape?.up ?? [0, 1, 0]),
+      up: normalize(layer.basis ? rotateByBasis(layer.basis, rawUp) : rawUp),
       softness: def.shape?.softness ?? 0.2,
     },
     noise: {
@@ -744,8 +802,10 @@ function updateRequest(
   const def = layer.definition;
   const r = layer.request!;
   const lifetime = def.lifetime;
+  const basis = layer.basis;
+  const rawUp = def.shape?.up ?? [0, 1, 0];
   r.shape.type = def.shape?.type ?? 'sphere';
-  r.shape.up = normalize(def.shape?.up ?? [0, 1, 0]);
+  r.shape.up = normalize(basis ? rotateByBasis(basis, rawUp) : rawUp);
   r.shape.softness = def.shape?.softness ?? 0.2;
   r.noise.frequency = def.noise?.frequency ?? 1;
   r.noise.octaves = def.noise?.octaves ?? 1;
@@ -777,9 +837,15 @@ function updateRequest(
       : t
     : 0;
   const { extent, noiseOffset: offset } = layer;
-  layer.center[0] = layer.position[0] + center[0] + (drift ? drift[0] * driftAmt : 0);
-  layer.center[1] = layer.position[1] + center[1] + (drift ? drift[1] * driftAmt : 0);
-  layer.center[2] = layer.position[2] + center[2] + (drift ? drift[2] * driftAmt : 0);
+  const localCenter: Vec3Tuple = [
+    center[0] + (drift ? drift[0] * driftAmt : 0),
+    center[1] + (drift ? drift[1] * driftAmt : 0),
+    center[2] + (drift ? drift[2] * driftAmt : 0),
+  ];
+  const worldCenter = basis ? rotateByBasis(basis, localCenter) : localCenter;
+  layer.center[0] = layer.position[0] + worldCenter[0];
+  layer.center[1] = layer.position[1] + worldCenter[1];
+  layer.center[2] = layer.position[2] + worldCenter[2];
   if (r.shape.type === 'sphere') {
     extent[0] = size[0] * scale;
     extent[1] = 0;
@@ -795,9 +861,10 @@ function updateRequest(
   } else {
     extent[0] = size[0] * scale;
     extent[1] = size[1] * scale;
-    extent[2] = (r.shape.type === 'cone' ? size[2] : size[0]) * scale;
+    extent[2] = (r.shape.type === 'cone' || r.shape.type === 'flame' ? size[2] : size[0]) * scale;
   }
-  const scroll = def.noise?.scroll ?? [0, 0, 0];
+  const rawScroll = def.noise?.scroll ?? [0, 0, 0];
+  const scroll = basis ? rotateByBasis(basis, rawScroll) : rawScroll;
   offset[0] = -scroll[0] * age;
   offset[1] = -scroll[1] * age;
   offset[2] = -scroll[2] * age;
@@ -836,11 +903,15 @@ function layerLight(
   const spec = def.light!;
   let gain = Math.max(0, evaluateCurve(def.lifetime.brightness, t));
   if (spec.flicker && spec.flicker.amplitude > 0) {
-    const wobble = smoothNoise1d(age * spec.flicker.speed, layer.seed) * 2 - 1;
+    // Two-octave fire flicker: a slower breath layered with a rapid crackle
+    const slow = smoothNoise1d(age * spec.flicker.speed * 0.42, layer.seed) * 2 - 1;
+    const fast = smoothNoise1d(age * spec.flicker.speed, mixSeed(layer.seed, 17)) * 2 - 1;
+    const wobble = slow * 0.62 + fast * 0.38;
     gain *= Math.max(0, 1 + spec.flicker.amplitude * wobble);
   }
   if (spec.intensity <= 0 || gain <= 0) return null;
-  const offset = spec.offset ?? def.shape?.center ?? [0, 0, 0];
+  const rawOffset = spec.offset ?? def.shape?.center ?? [0, 0, 0];
+  const offset = layer.basis ? rotateByBasis(layer.basis, rawOffset) : rawOffset;
   return {
     light: {
       type: 'point',
@@ -928,6 +999,7 @@ function spawnBurstParticles(
   spec: VfxParticles,
   position: Vec3Tuple,
   direction: [number, number, number],
+  basis: DirectionBasis | null,
   seed: number,
 ): ParticleState[] {
   const random = mulberry32(seed);
@@ -936,7 +1008,7 @@ function spawnBurstParticles(
   const delaySpan = spec.delay ? Math.max(0, spec.delay[1] - spec.delay[0]) : 0;
   for (let i = 0; i < spec.count; i++) {
     const spawnAge = delayMin + delaySpan * random();
-    out.push(createParticle(spec, position, direction, spawnAge, random));
+    out.push(createParticle(spec, position, direction, basis, spawnAge, random));
   }
   return out;
 }
@@ -945,6 +1017,7 @@ function createParticle(
   spec: VfxParticles,
   position: Vec3Tuple,
   direction: [number, number, number],
+  basis: DirectionBasis | null,
   spawnAge: number,
   random: () => number,
 ): ParticleState {
@@ -966,14 +1039,21 @@ function createParticle(
   let oy = 0;
   let oz = 0;
   if (spec.spawnRadius) {
-    // Uniform-ish point inside ellipsoid
+    // Uniform-ish point inside ellipsoid; rotated into the surface frame when `alignToDirection` is active
     const r = Math.cbrt(random());
     const theta = random() * TAU;
     const z = random() * 2 - 1;
     const xy = Math.sqrt(Math.max(0, 1 - z * z));
-    ox = r * xy * Math.cos(theta) * spec.spawnRadius[0];
-    oy = r * z * spec.spawnRadius[1];
-    oz = r * xy * Math.sin(theta) * spec.spawnRadius[2];
+    const lx = r * xy * Math.cos(theta) * spec.spawnRadius[0];
+    const ly = r * z * spec.spawnRadius[1];
+    const lz = r * xy * Math.sin(theta) * spec.spawnRadius[2];
+    if (basis) {
+      [ox, oy, oz] = rotateByBasis(basis, [lx, ly, lz]);
+    } else {
+      ox = lx;
+      oy = ly;
+      oz = lz;
+    }
   }
 
   const x0 = position[0] + ox;
@@ -1093,6 +1173,13 @@ function simulateParticleTo(
   const friction = Math.min(1, Math.max(0, spec.friction ?? 0.7));
   const turbAmp = spec.turbulence?.amplitude ?? 0;
   const turbFreq = (spec.turbulence?.frequency ?? 1) * TAU;
+  // Per-particle frequency/amplitude variety derived deterministically from seedPhase so embers weave organically
+  const uSeed = (p.seedPhase / TAU) % 1;
+  const freqScale = 0.65 + uSeed * 0.7;
+  const ampScale = 0.6 + ((uSeed * 7.31) % 1) * 0.75;
+  const phX0 = p.seedPhase;
+  const phY0 = p.seedPhase * 1.618 + 1.1;
+  const phZ0 = p.seedPhase * 2.236 + 2.4;
 
   for (let s = 0; s < steps; s++) {
     p.simSteps++;
@@ -1103,10 +1190,11 @@ function simulateParticleTo(
     let ay = -g - drag * p.vy;
     let az = -drag * p.vz;
     if (turbAmp > 0) {
-      const ph = p.simAge * turbFreq + p.seedPhase;
-      ax += Math.sin(ph) * turbAmp;
-      ay += Math.cos(ph * 1.37 + 1.1) * turbAmp * 0.35;
-      az += Math.cos(ph * 0.83 + 2.4) * turbAmp;
+      const f = p.simAge * turbFreq * freqScale;
+      const a = turbAmp * ampScale;
+      ax += (Math.sin(f * 0.65 + phX0) * 0.68 + Math.sin(f * 1.53 + phZ0) * 0.32) * a;
+      ay += (Math.cos(f * 0.92 + phY0) * 0.65 + Math.sin(f * 1.87 + phX0) * 0.35) * a * 0.3;
+      az += (Math.cos(f * 0.58 + phZ0) * 0.68 + Math.cos(f * 1.41 + phY0) * 0.32) * a;
     }
 
     p.vx += ax * dt;
@@ -1269,6 +1357,92 @@ function normalize(v: readonly number[]): [number, number, number] {
 
 function cross(a: readonly number[], b: readonly number[]): [number, number, number] {
   return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+}
+
+function layerAlignsToDirection(
+  definition: VfxEffectDefinition,
+  layer: VfxLayerDefinition,
+): boolean {
+  return (
+    layer.alignToDirection ??
+    (definition.kind === 'compound' && definition.alignToDirection === true)
+  );
+}
+
+/** Builds a right-handed orthonormal basis whose +Y aligns with `dir`. */
+function buildDirectionBasis(dir: readonly [number, number, number]): DirectionBasis {
+  const up = normalize(dir);
+  if (up[1] > 0.9999) {
+    return { right: [1, 0, 0], up: [0, 1, 0], forward: [0, 0, 1] };
+  }
+  if (up[1] < -0.9999) {
+    return { right: [1, 0, 0], up: [0, -1, 0], forward: [0, 0, -1] };
+  }
+  const right = normalize(cross(up, [0, 1, 0]));
+  const forward = cross(right, up);
+  return { right, up, forward };
+}
+
+function rotateByBasis(
+  basis: DirectionBasis,
+  v: readonly [number, number, number],
+): [number, number, number] {
+  const { right, up, forward } = basis;
+  return [
+    right[0] * v[0] + up[0] * v[1] + forward[0] * v[2],
+    right[1] * v[0] + up[1] * v[1] + forward[1] * v[2],
+    right[2] * v[0] + up[2] * v[1] + forward[2] * v[2],
+  ];
+}
+
+/**
+ * Computes the world-axis-aligned voxel box (`origin`, `dims`) that tightly encloses a local volume box
+ * rotated into `basis` around `position`. Preserves exact `dims` for all 6 voxel face normals while clamping
+ * diagonal normals within the atlas/growth page limit.
+ */
+function orientedVolumeBox(
+  cell: number,
+  size: Vec3Tuple,
+  localOrigin: Vec3Tuple,
+  position: Vec3Tuple,
+  basis: DirectionBasis,
+  growing: boolean,
+): { origin: [number, number, number]; dims: [number, number, number] } {
+  const minW: [number, number, number] = [
+    Number.POSITIVE_INFINITY,
+    Number.POSITIVE_INFINITY,
+    Number.POSITIVE_INFINITY,
+  ];
+  const maxW: [number, number, number] = [
+    Number.NEGATIVE_INFINITY,
+    Number.NEGATIVE_INFINITY,
+    Number.NEGATIVE_INFINITY,
+  ];
+  const lx = [-localOrigin[0] * size[0], (1 - localOrigin[0]) * size[0]];
+  const ly = [-localOrigin[1] * size[1], (1 - localOrigin[1]) * size[1]];
+  const lz = [-localOrigin[2] * size[2], (1 - localOrigin[2]) * size[2]];
+  for (const cx of lx) {
+    for (const cy of ly) {
+      for (const cz of lz) {
+        const w = rotateByBasis(basis, [cx, cy, cz]);
+        for (let a = 0; a < 3; a++) {
+          if (w[a] < minW[a]) minW[a] = w[a];
+          if (w[a] > maxW[a]) maxW[a] = w[a];
+        }
+      }
+    }
+  }
+  const origin: [number, number, number] = [0, 0, 0];
+  const dims: [number, number, number] = [1, 1, 1];
+  for (let a = 0; a < 3; a++) {
+    const maxDim = growing ? GROWTH_SLOT_DIMS[a] : 64;
+    const rawDim = Math.max(1, Math.ceil(maxW[a] - minW[a] - 1e-6));
+    const dim = Math.min(maxDim, rawDim);
+    const excess = rawDim - dim;
+    dims[a] = dim;
+    origin[a] = Math.round(position[a] / cell + minW[a] + excess * 0.5);
+  }
+  return { origin, dims };
 }
 
 const _from: [number, number, number] = [0, 0, 0];

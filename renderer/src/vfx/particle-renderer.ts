@@ -10,8 +10,8 @@ import { LumenGiPipeline } from '../gi/lumen-pipeline.ts';
 
 /** Most blocks drawn per cell size. */
 export const MAX_PARTICLES_PER_SIZE = 2048;
-/** The two cell sizes effects come in. */
-export const PARTICLE_CELL_SIZES = [0.1, 0.05] as const;
+/** Particle block sizes aligned to the 0.1m world voxel grid (1x, 1/2x and 1/4x). */
+export const PARTICLE_CELL_SIZES = [0.1, 0.05, 0.025] as const;
 
 /** One block this frame: where it is (already on its cell's centre), its colour and its glow. */
 export interface ParticleInstance {

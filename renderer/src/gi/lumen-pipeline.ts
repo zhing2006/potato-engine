@@ -107,6 +107,8 @@ import {
 import {
   clearOnDraw,
   createLumenUniforms,
+  DEFAULT_SCREEN_GI_RAYS,
+  DEFAULT_SHADOW_TRACED_LIGHTS,
   EXPOSURE_METER_INTERVAL_MS,
   GI_TEXTURE_KEYS,
   type GiTextureSet,
@@ -117,6 +119,8 @@ import {
   type LumenGiOptions,
   type LumenGiRuntimeOptions,
   type LumenPassContext,
+  MAX_SCREEN_GI_RAYS,
+  MAX_SHADOW_TRACED_LIGHTS,
   MIRROR_MAX_ROUGHNESS,
   REFLECTION_DEBUG_VIEW_INDEX,
   REFLECTION_TRACE_MAX_ROUGHNESS,
@@ -130,6 +134,11 @@ import type { WorldCacheGridSpec } from './world-cache-grid.ts';
 
 export { type BloomParams, DEFAULT_BLOOM_PARAMS } from './lumen-bloom.ts';
 export { type LocalLight, MAX_LOCAL_LIGHTS } from './lumen-local-lights.ts';
+
+/** A whole number from 1 to `max`; anything else falls back to the nearest end. */
+function clampCount(value: number, max: number): number {
+  return Number.isFinite(value) ? Math.max(1, Math.min(max, Math.round(value))) : 1;
+}
 
 /** Most lights of effects lit at once (see `LumenGiPipeline.setEffectLights`). */
 export const MAX_EFFECT_LIGHTS = 8;
@@ -504,6 +513,8 @@ export class LumenGiPipeline {
       meshShadows: options.meshShadows ?? true,
       volumeHalfResolution: options.volumeHalfResolution ?? false,
       volumeSelfShadow: options.volumeSelfShadow ?? true,
+      screenGiRays: options.screenGiRays ?? DEFAULT_SCREEN_GI_RAYS,
+      shadowTracedLights: options.shadowTracedLights ?? DEFAULT_SHADOW_TRACED_LIGHTS,
     });
     this.buildComputeAndCompositePipelines();
   }
@@ -529,6 +540,15 @@ export class LumenGiPipeline {
     }
     if (options.volumeSelfShadow !== undefined) {
       this.volumes.setSelfShadow(options.volumeSelfShadow);
+    }
+    if (options.screenGiRays !== undefined) {
+      this.uniforms.uScreenGiRays.value = clampCount(options.screenGiRays, MAX_SCREEN_GI_RAYS);
+    }
+    if (options.shadowTracedLights !== undefined) {
+      this.uniforms.uShadowTracedLights.value = clampCount(
+        options.shadowTracedLights,
+        MAX_SHADOW_TRACED_LIGHTS,
+      );
     }
   }
 
@@ -801,6 +821,7 @@ export class LumenGiPipeline {
     this.localLightSources.set(this.localLightSourceScratch);
     this.localLightAttr.needsUpdate = true;
     this.uniforms.uLocalLightCount.value = count;
+    this.uniforms.uSceneLightCount.value = sceneCount;
     const [lMinX, lMinY, lMinZ, lMaxX, lMaxY, lMaxZ] = computePackedLocalLightBounds(
       scratch,
       count,

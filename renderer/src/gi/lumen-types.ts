@@ -105,7 +105,23 @@ export interface LumenGiOptions {
   volumeHalfResolution?: boolean;
   /** Whether effect volumes that ask for it shadow themselves from the Sun (default true). */
   volumeSelfShadow?: boolean;
+  /**
+   * Screen GI rays traced per half-resolution pixel each frame, 1 to `MAX_SCREEN_GI_RAYS` (default 4). Fewer rays
+   * cost less and leave more noise for the temporal accumulation to settle.
+   */
+  screenGiRays?: number;
+  /**
+   * How many of the point and spot lights on a surface get a shadow ray of their own, the strongest first, 1 to
+   * `MAX_SHADOW_TRACED_LIGHTS` (default 2). The rest take the average visibility those rays found (see
+   * `lumen-local-lights.ts`).
+   */
+  shadowTracedLights?: number;
 }
+
+export const DEFAULT_SCREEN_GI_RAYS = 4;
+export const MAX_SCREEN_GI_RAYS = 8;
+export const DEFAULT_SHADOW_TRACED_LIGHTS = 2;
+export const MAX_SHADOW_TRACED_LIGHTS = 3;
 
 /** The options a pipeline can switch while it runs (see `LumenGiPipeline.setRuntimeOptions`). */
 export type LumenGiRuntimeOptions = Pick<
@@ -117,6 +133,8 @@ export type LumenGiRuntimeOptions = Pick<
   | 'bloom'
   | 'volumeHalfResolution'
   | 'volumeSelfShadow'
+  | 'screenGiRays'
+  | 'shadowTracedLights'
 >;
 
 // 1D 3x3 Ā-Trous wavelet weights: [1/4, 1/2, 1/4]
@@ -448,6 +466,12 @@ export function createLumenUniforms() {
     uMeshShadowUvBounds: uniform(new Vector4(0, 0, 1, 1)),
     /** How many lights of `localLights` are lit this frame (see `lumen-local-lights.ts`). */
     uLocalLightCount: uniform(0),
+    /** How many of those are the scene's own; the effects' lights come after them. */
+    uSceneLightCount: uniform(0),
+    /** Screen GI rays per half-resolution pixel (`LumenGiOptions.screenGiRays`). */
+    uScreenGiRays: uniform(DEFAULT_SCREEN_GI_RAYS),
+    /** Lights per surface that get a shadow ray of their own (`LumenGiOptions.shadowTracedLights`). */
+    uShadowTracedLights: uniform(DEFAULT_SHADOW_TRACED_LIGHTS),
     /** Exact world-space union AABB of all active local light spheres/spot-cones for register-only culling. */
     uLocalLightMin: uniform(new Vector3(1e9, 1e9, 1e9)),
     uLocalLightMax: uniform(new Vector3(-1e9, -1e9, -1e9)),

@@ -16,7 +16,7 @@ import {
   vec3,
 } from 'three/tsl';
 import type { Node } from 'three/webgpu';
-import type { LumenPassContext } from './lumen-types.ts';
+import { type LumenPassContext, MAX_SHADOW_TRACED_LIGHTS } from './lumen-types.ts';
 import type { createVisibilityTraceHelpers } from './lumen-visibility-trace.ts';
 
 /**
@@ -383,6 +383,14 @@ export function createLocalLightHelpers(
       .and(pos.z.greaterThanEqual(ctx.uLocalLightMin.z))
       .and(pos.z.lessThanEqual(ctx.uLocalLightMax.z));
 
+  /**
+   * Calls `body` with each light that reaches the surface. Of the scene's own lights, only those that light it the
+   * most get a shadow ray, as many as `uShadowTracedLights`; the rest take the average visibility those rays
+   * found, weighted by their light. A scene's lights that light one spot together mostly hang near each other (a
+   * row of wall washers on one track), so what blocks the strongest also blocks the rest, and a wall lit by eight
+   * washers costs two rays a pixel instead of eight. An effect's light (an explosion's flash) is nowhere near the
+   * fixtures and comes and goes, so it always gets a ray of its own and never stands in for them.
+   */
   const forEachLocalLight = (
     surfaceIn: LocalLightSurface,
     maxSteps: number,
@@ -390,18 +398,119 @@ export function createLocalLightHelpers(
   ): void => {
     const surface = copySurface(surfaceIn);
     If(count.greaterThan(int(0)).and(inLightUnion(surface.position)), () => {
-      Loop(count, ({ i }) => {
-        const v0 = lights.element(int(i).mul(int(LOCAL_LIGHT_VEC4_COUNT)).toUint());
+      const sceneCount = ctx.uSceneLightCount.toInt();
+      // Cheap geometry first: the light's range covers the surface and the surface faces it
+      const reaches = (i: Node<'int'>) => {
+        const v0 = lights.element(i.mul(int(LOCAL_LIGHT_VEC4_COUNT)).toUint());
         const toL = v0.xyz.sub(surface.position);
-        If(
-          dot(toL, toL).mul(v0.w).lessThan(1.0).and(dot(surface.normal, toL).greaterThan(0.0)),
-          () => {
-            const s = sampleLight(int(i), surface);
-            If(dot(s.light, LUMA).greaterThan(1e-6), () => {
-              body(s, s.light.mul(visibility(surface, s, maxSteps)));
+        return dot(toL, toL).mul(v0.w).lessThan(1.0).and(dot(surface.normal, toL).greaterThan(0.0));
+      };
+      const hasLight = (s: LocalLightSample) => dot(s.light, LUMA).greaterThan(1e-6);
+
+      // The scene's shadow-casting lights that light this surface the most, strongest first, and whether any
+      // light reaches it at all
+      const slotIndex = Array.from({ length: MAX_SHADOW_TRACED_LIGHTS }, () => int(-1).toVar());
+      const slotWeight = Array.from({ length: MAX_SHADOW_TRACED_LIGHTS }, () => float(0.0).toVar());
+      const anyLight = uint(0).toVar();
+      // Whether one of the scene's own lights reaches it; an effect's light alone needs no last pass over them
+      const anySceneLight = uint(0).toVar();
+      Loop(count, ({ i }) => {
+        If(reaches(int(i)), () => {
+          const s = sampleLight(int(i), surface);
+          const candWeight = dot(s.light, LUMA).mul(s.nDotL).toVar();
+          const candIndex = int(i).toVar();
+          If(hasLight(s), () => {
+            anyLight.assign(uint(1));
+            If(int(i).lessThan(sceneCount), () => {
+              anySceneLight.assign(uint(1));
             });
-          },
-        );
+          });
+          If(
+            hasLight(s).and(int(i).lessThan(sceneCount)).and(s.castsShadows.greaterThan(0.5)),
+            () => {
+              // Carry the candidate down the slots, swapping it with each weaker one
+              for (let k = 0; k < MAX_SHADOW_TRACED_LIGHTS; k++) {
+                If(candWeight.greaterThan(slotWeight[k]), () => {
+                  const w = slotWeight[k].toVar();
+                  const idx = slotIndex[k].toVar();
+                  slotWeight[k].assign(candWeight);
+                  slotIndex[k].assign(candIndex);
+                  candWeight.assign(w);
+                  candIndex.assign(idx);
+                });
+              }
+            },
+          );
+        });
+      });
+
+      If(anyLight.equal(uint(1)), () => {
+        const traced = ctx.uShadowTracedLights.toInt();
+        // A slot past the preset's count is not traced: its light takes the average like the rest
+        for (let k = 0; k < MAX_SHADOW_TRACED_LIGHTS; k++) {
+          If(int(k).greaterThanEqual(traced), () => {
+            slotIndex[k].assign(int(-1));
+          });
+        }
+        const slotAt = (k: Node<'int'>) => {
+          let picked: Node<'int'> = slotIndex[MAX_SHADOW_TRACED_LIGHTS - 1];
+          for (let j = MAX_SHADOW_TRACED_LIGHTS - 2; j >= 0; j--) {
+            picked = select(k.equal(int(j)), slotIndex[j], picked);
+          }
+          return picked;
+        };
+
+        // One shader loop traces every ray, so the shader holds a single copy of the trace: first the slots, then
+        // each effect light, which is lit right here as it gets its ray
+        const slotVis = slotIndex.map(() => vec3(1.0).toVar());
+        const effectCount = count.sub(sceneCount);
+        Loop(traced.add(effectCount), ({ i }) => {
+          const e = int(i);
+          const isSlot = e.lessThan(traced);
+          const index = select(isSlot, slotAt(e), sceneCount.add(e.sub(traced))).toVar();
+          If(index.greaterThanEqual(int(0)).and(isSlot.or(reaches(index))), () => {
+            const s = sampleLight(index, surface);
+            If(isSlot.or(hasLight(s)), () => {
+              const vis = visibility(surface, s, maxSteps).toVar();
+              If(isSlot, () => {
+                for (let k = 0; k < MAX_SHADOW_TRACED_LIGHTS; k++) {
+                  If(e.equal(int(k)), () => {
+                    slotVis[k].assign(vis);
+                  });
+                }
+              }).Else(() => {
+                body(s, s.light.mul(vis));
+              });
+            });
+          });
+        });
+
+        const visSum = vec3(0.0).toVar();
+        const weightSum = float(0.0).toVar();
+        for (let k = 0; k < MAX_SHADOW_TRACED_LIGHTS; k++) {
+          If(slotIndex[k].greaterThanEqual(int(0)), () => {
+            visSum.addAssign(slotVis[k].mul(slotWeight[k]));
+            weightSum.addAssign(slotWeight[k]);
+          });
+        }
+        const otherVis = visSum.div(max(weightSum, float(1e-8))).toVar();
+
+        If(anySceneLight.equal(uint(1)), () => {
+          Loop(sceneCount, ({ i }) => {
+            If(reaches(int(i)), () => {
+              const s = sampleLight(int(i), surface);
+              If(hasLight(s), () => {
+                const vis = select(s.castsShadows.greaterThan(0.5), otherVis, vec3(1.0)).toVar();
+                for (let k = 0; k < MAX_SHADOW_TRACED_LIGHTS; k++) {
+                  If(slotIndex[k].equal(int(i)), () => {
+                    vis.assign(slotVis[k]);
+                  });
+                }
+                body(s, s.light.mul(vis));
+              });
+            });
+          });
+        });
       });
     });
   };

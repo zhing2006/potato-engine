@@ -400,8 +400,9 @@ export function createCompositeQuad(
         specularOf(ctx.uSunDir, nDotL, alpha).mul(sunLight),
       );
 
-      // Point and spot lights, each with a shadow ray of its own. A highlight widens with the size the bulb
-      // looks from the surface; mirror-like finishes get none, as they reflect the glowing fixture itself.
+      // Point and spot lights, shadowed by rays toward the strongest few (see `forEachLocalLight`). A
+      // highlight widens with the size the bulb looks from the surface; mirror-like finishes get none, as they
+      // reflect the glowing fixture itself.
       const localLight = vec3(0.0).toVar();
       const localSpecular = vec3(0.0).toVar();
       forEachLocalLight(

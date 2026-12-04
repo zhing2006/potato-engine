@@ -564,10 +564,12 @@ export function createScreenGiComputeFn(
         const sceneDirSum = vec3(0.0).toVar();
         // Ray directions weighted by the sky's visibility along them
         const skyDirSum = vec3(0.0).toVar();
-        const numRays = 4;
+        // Rays per pixel, set by the quality preset (`LumenGiOptions.screenGiRays`)
+        const numRays = ctx.uScreenGiRays.toInt();
+        const numRaysF = numRays.toFloat();
 
         Loop(numRays, ({ i }) => {
-          const u1 = fract(float(i).add(ign2).div(float(numRays)));
+          const u1 = fract(float(i).add(ign2).div(numRaysF));
           const r = sqrt(u1);
           const phi = float(i).mul(2.39996323).add(ign.mul(6.2831853));
           const localX = r.mul(cos(phi));
@@ -668,7 +670,7 @@ export function createScreenGiComputeFn(
                   shadowOrigin: probeSamplePos,
                 },
                 localLightPickNoise(
-                  py.mul(giW).add(px).mul(uint(numRays)).add(uint(i)),
+                  py.mul(giW).add(px).mul(numRays.toUint()).add(uint(i)),
                   ctx.uFrameIndex,
                 ),
                 LOCAL_LIGHT_GI_SHADOW_STEPS,
@@ -694,10 +696,10 @@ export function createScreenGiComputeFn(
           sceneDirSum.addAssign(rayDir.mul(dot(sceneLight, vec3(0.2126, 0.7152, 0.0722))));
         });
 
-        const rawSky = skySum.div(float(numRays));
-        const rawGi = sceneSum.div(float(numRays)).add(rawSky.xyz);
-        const rawSceneDir = sceneDirSum.div(float(numRays));
-        const rawSkyDir = skyDirSum.div(float(numRays));
+        const rawSky = skySum.div(numRaysF);
+        const rawGi = sceneSum.div(numRaysF).add(rawSky.xyz);
+        const rawSceneDir = sceneDirSum.div(numRaysF);
+        const rawSkyDir = skyDirSum.div(numRaysF);
         const rawLuma = dot(rawGi, vec3(0.2126, 0.7152, 0.0722));
         const rawLumaSq = rawLuma.mul(rawLuma);
 

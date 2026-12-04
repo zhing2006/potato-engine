@@ -32,6 +32,14 @@ import { ParticleRenderer } from './vfx/particle-renderer.ts';
 import { VfxSystem } from './vfx/vfx-system.ts';
 import { createStrictWebGPURenderer } from './webgpu-guard.ts';
 
+/** A render size, as `EngineRenderer.resize` takes it. */
+export interface EngineRenderSize {
+  cssWidth: number;
+  cssHeight: number;
+  renderPixelWidth?: number;
+  renderPixelHeight?: number;
+}
+
 export interface EngineTelemetry {
   fps: number;
   frameTimeMs: number;
@@ -202,13 +210,29 @@ export class EngineRenderer {
     return this.chunkManager;
   }
 
-  /** Replaces the active `SimulationWorld` (e.g. when switching sandbox scenes or testing 16^3 vs 32^3 chunk sizes). */
-  replaceSimulation(nextSim: SimulationWorld, giOptions?: LumenGiOptions): void {
+  /**
+   * Replaces the active `SimulationWorld` (e.g. when switching sandbox scenes or testing 16^3 vs 32^3 chunk sizes).
+   * With `size` (the arguments of `resize`), the new GI pipeline is built at that size straight away instead of
+   * being built at the old one and resized after.
+   */
+  replaceSimulation(
+    nextSim: SimulationWorld,
+    giOptions?: LumenGiOptions,
+    size?: EngineRenderSize,
+  ): void {
     this.chunkManager.dispose();
     this.scene.remove(this.chunkManager.rootGroup);
     this.glassScene.remove(this.chunkManager.transmissiveRoot);
     this.giPipeline.dispose();
     this.gpuBuffers.dispose();
+    if (size) {
+      this.applyRendererSize(
+        size.cssWidth,
+        size.cssHeight,
+        size.renderPixelWidth,
+        size.renderPixelHeight,
+      );
+    }
 
     this.simulation = nextSim;
     this.gpuBuffers = new GpuVoxelBufferSync(nextSim.staticVolume, nextSim.materials);
@@ -246,6 +270,22 @@ export class EngineRenderer {
     renderPixelWidth?: number,
     renderPixelHeight?: number,
   ): void {
+    const [rw, rh] = this.applyRendererSize(
+      cssWidth,
+      cssHeight,
+      renderPixelWidth,
+      renderPixelHeight,
+    );
+    this.giPipeline.resize(rw, rh);
+  }
+
+  /** Sizes the canvas, camera and foreground layer; returns the render size in pixels for the GI pipeline. */
+  private applyRendererSize(
+    cssWidth: number,
+    cssHeight: number,
+    renderPixelWidth?: number,
+    renderPixelHeight?: number,
+  ): [number, number] {
     const w = Math.max(1, cssWidth);
     const h = Math.max(1, cssHeight);
     if (renderPixelWidth !== undefined && renderPixelHeight !== undefined) {
@@ -256,8 +296,7 @@ export class EngineRenderer {
       this.camera.aspect = w / h;
       this.camera.updateProjectionMatrix();
       this.foreground.resize(w, h);
-      this.giPipeline.resize(rw, rh);
-      return;
+      return [rw, rh];
     }
 
     const pr = Math.min(window.devicePixelRatio || 1, 2);
@@ -266,7 +305,7 @@ export class EngineRenderer {
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.foreground.resize(w, h);
-    this.giPipeline.resize(Math.floor(w * pr), Math.floor(h * pr));
+    return [Math.floor(w * pr), Math.floor(h * pr)];
   }
 
   /**

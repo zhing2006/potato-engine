@@ -1,5 +1,6 @@
 export * from './animation/timeline-events.ts';
 export * from './assets/gltf-manager.ts';
+export * from './assets/quad-seams.ts';
 export * from './audio/spatial-audio.ts';
 export * from './engine-renderer.ts';
 export * from './foreground/foreground-layer.ts';

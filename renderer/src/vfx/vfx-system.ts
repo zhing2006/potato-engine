@@ -265,6 +265,11 @@ export class VfxSystem {
     return true;
   }
 
+  /** True while the effect handle is still live under the VFX system's own simulation clock. */
+  isActive(handle: number): boolean {
+    return this.effects.has(handle);
+  }
+
   stop(handle: number): void {
     const effect = this.effects.get(handle);
     if (effect) this.drop(effect);

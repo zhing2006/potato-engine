@@ -30,7 +30,12 @@ import {
   vec4,
 } from 'three/tsl';
 import type { Node, StorageBufferNode } from 'three/webgpu';
-import { LOCAL_LIGHT_GI_SHADOW_STEPS, localLightPickNoise } from './lumen-local-lights.ts';
+import {
+  LOCAL_LIGHT_GI_SHADOW_STEPS,
+  LOCAL_LIGHT_SHADOW_STEPS,
+  LOCAL_LIGHT_VEC4_COUNT,
+  localLightPickNoise,
+} from './lumen-local-lights.ts';
 import { createGpuRayHelpers } from './lumen-ray-trace.ts';
 import {
   ATROUS_KERNEL_1D,
@@ -212,12 +217,16 @@ export function createProbeMaskComputeFn(
   });
 }
 
+export const FOREGROUND_LOCAL_LIGHT_COUNT = 4;
+export const FOREGROUND_PROBE_VEC4_COUNT = 2 + FOREGROUND_LOCAL_LIGHT_COUNT * 2;
+
 export function createForegroundProbeSampleComputeFn(
   ctx: LumenPassContext,
   cacheReadNode: StorageBufferNode<'vec4'>,
   targetWriteNode: StorageBufferNode<'vec4'>,
 ) {
   const { sampleProbeCache, traceVisibilityRay } = createGpuRayHelpers(ctx, cacheReadNode);
+  const lumaWeights = vec3(0.2126, 0.7152, 0.0722);
   return Fn(() => {
     // One thread looks up indirect irradiance and traces direct sun visibility on GPU (zero CPU raycast)
     const irr = sampleProbeCache(ctx.uFgAnchor, vec3(0.0), LUMEN_PROBE_SAMPLE_CONFIG);
@@ -269,6 +278,69 @@ export function createForegroundProbeSampleComputeFn(
       vec3(0.0),
     );
     targetWriteNode.element(uint(1)).assign(vec4(directSun, float(1.0)));
+
+    // Clear the foreground local-light slots before collecting up to 4 strongest visible local lights.
+    Loop({ start: int(0), end: int(FOREGROUND_LOCAL_LIGHT_COUNT) }, ({ i }) => {
+      const slotBase = uint(2).add(i.toUint().mul(uint(2)));
+      targetWriteNode.element(slotBase).assign(vec4(0.0, 1.0, 0.0, 0.0));
+      targetWriteNode.element(slotBase.add(uint(1))).assign(vec4(0.0, 0.0, 0.0, 0.0));
+    });
+
+    const lightCount = ctx.uLocalLightCount.toInt();
+    Loop({ start: int(0), end: lightCount }, ({ i }) => {
+      const base = i.mul(int(LOCAL_LIGHT_VEC4_COUNT)).toUint();
+      const v0 = ctx.localLights.element(base);
+      const v1 = ctx.localLights.element(base.add(uint(1)));
+      const v2 = ctx.localLights.element(base.add(uint(2)));
+      const v3 = ctx.localLights.element(base.add(uint(3)));
+
+      const toLight = v0.xyz.sub(ctx.uFgAnchor).toVar();
+      const dist2 = max(dot(toLight, toLight), float(1e-8)).toVar();
+      const dist = sqrt(dist2).toVar();
+      const dir = toLight.div(dist).toVar();
+
+      const rangeRatio2 = dist2.mul(v0.w);
+      const win = max(float(1.0).sub(rangeRatio2.mul(rangeRatio2)), float(0.0));
+      const falloff = win.mul(win).div(max(dist2, float(0.05 * 0.05)));
+
+      const cosAngle = dot(dir.negate(), v2.xyz);
+      const cone = clamp(cosAngle.sub(v2.w).mul(v3.x), float(0.0), float(1.0));
+      const unoccluded = v1.xyz.mul(falloff.mul(cone.mul(cone)).mul(v3.w)).toVar();
+      const estLuma = dot(unoccluded, lumaWeights).toVar();
+
+      If(estLuma.greaterThan(1e-4), () => {
+        // Find the weakest existing slot; only trace a visibility ray if this light can beat it.
+        const minSlot = int(0).toVar();
+        const minLuma = targetWriteNode.element(uint(3)).w.toVar();
+        Loop({ start: int(1), end: int(FOREGROUND_LOCAL_LIGHT_COUNT) }, ({ i: sIdx }) => {
+          const sLuma = targetWriteNode.element(uint(3).add(sIdx.toUint().mul(uint(2)))).w.toVar();
+          If(sLuma.lessThan(minLuma), () => {
+            minLuma.assign(sLuma);
+            minSlot.assign(sIdx);
+          });
+        });
+
+        If(estLuma.greaterThan(minLuma), () => {
+          const vis = vec3(1.0).toVar();
+          If(v3.y.greaterThan(0.5), () => {
+            const ray = traceVisibilityRay(
+              ctx.uFgAnchor,
+              dir,
+              max(dist.sub(float(0.03)), float(0.0)),
+              LOCAL_LIGHT_SHADOW_STEPS,
+            );
+            vis.assign(select(ray.clear.equal(uint(1)), ray.transmittance, vec3(0.0)));
+          });
+          const rad = unoccluded.mul(vis).toVar();
+          const finalLuma = dot(rad, lumaWeights).toVar();
+          If(finalLuma.greaterThan(minLuma), () => {
+            const slotBase = uint(2).add(minSlot.toUint().mul(uint(2)));
+            targetWriteNode.element(slotBase).assign(vec4(dir, float(1.0)));
+            targetWriteNode.element(slotBase.add(uint(1))).assign(vec4(rad, finalLuma));
+          });
+        });
+      });
+    });
   });
 }
 

@@ -32,11 +32,17 @@ export interface VoxelRaycastHit {
 }
 
 export interface PenetrationSegment {
+  /** Entity ID of the hit volume (`0` for static world, `> 0` for a dynamic rigid body). */
+  entityId?: number;
   entryVoxel: [number, number, number];
   entryNormal: [number, number, number];
   materialId: number;
   entryDistanceMeters: number;
   thicknessMeters: number;
+  entryPointMeters: [number, number, number];
+  exitPointMeters: [number, number, number];
+  entryEnergyRatio: number;
+  exitEnergyRatio: number;
 }
 
 export interface PenetrationRaycastResult {
@@ -630,35 +636,58 @@ export function raycastPenetration(
           const nX = lastAxis === 0 ? -stepX : 0;
           const nY = lastAxis === 1 ? -stepY : 0;
           const nZ = lastAxis === 2 ? -stepZ : 0;
+          const entryDistM = t * VOXEL_SIZE_METERS;
+          const entryPt: [number, number, number] = [
+            originMetersX + dx * entryDistM,
+            originMetersY + dy * entryDistM,
+            originMetersZ + dz * entryDistM,
+          ];
+          const entryRatio =
+            initialEnergy > 0 ? Math.max(0, Math.min(1, energy / initialEnergy)) : 0;
           activeSeg = {
             entryVoxel: [vx, vy, vz],
             entryNormal: [nX === 0 ? 0 : nX, nY === 0 ? 0 : nY, nZ === 0 ? 0 : nZ],
             materialId: matId,
-            entryDistanceMeters: t * VOXEL_SIZE_METERS,
+            entryDistanceMeters: entryDistM,
             thicknessMeters: 0,
+            entryPointMeters: entryPt,
+            exitPointMeters: [...entryPt],
+            entryEnergyRatio: entryRatio,
+            exitEnergyRatio: entryRatio,
           };
           segments.push(activeSeg);
         }
 
         if (energy <= cost) {
-          const frac = energy / cost;
+          const frac = Number.isFinite(cost) && cost > 0 ? energy / cost : 0;
           const stopT = (t + chordVoxels * frac) * VOXEL_SIZE_METERS;
+          const stopPt: [number, number, number] = [
+            originMetersX + dx * stopT,
+            originMetersY + dy * stopT,
+            originMetersZ + dz * stopT,
+          ];
           activeSeg.thicknessMeters += chordVoxels * frac * VOXEL_SIZE_METERS;
+          activeSeg.exitPointMeters = stopPt;
+          activeSeg.exitEnergyRatio = 0;
           return {
             initialEnergy,
             remainingEnergy: 0,
             stopped: true,
-            stopPointMeters: [
-              originMetersX + dx * stopT,
-              originMetersY + dy * stopT,
-              originMetersZ + dz * stopT,
-            ],
+            stopPointMeters: stopPt,
             segments,
           };
         }
 
         energy -= cost;
+        const exitDistM = clampedNextT * VOXEL_SIZE_METERS;
         activeSeg.thicknessMeters += chordVoxels * VOXEL_SIZE_METERS;
+        activeSeg.exitPointMeters = [
+          originMetersX + dx * exitDistM,
+          originMetersY + dy * exitDistM,
+          originMetersZ + dz * exitDistM,
+        ];
+        activeSeg.exitEnergyRatio =
+          initialEnergy > 0 ? Math.max(0, Math.min(1, energy / initialEnergy)) : 0;
       } else {
         activeSeg = null;
       }

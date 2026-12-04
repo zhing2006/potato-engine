@@ -563,4 +563,51 @@ describe.concurrent('Teardown connectivity island splitting & Rapier rigid-body 
       sim.dispose();
     }
   });
+
+  test('raycastPenetration orders static and dynamic voxel bodies along the ray and decays energy across both', () => {
+    const vol = new VoxelVolume({ sizeX: 32, sizeY: 16, sizeZ: 48, chunkSize: 16 });
+    // Thin 2-voxel (20cm) wood plank wall at z = 10..11 (1.0m..1.2m), WOOD_PLANK penetrationDecay = 5/voxel
+    fillBox(vol, 4, 2, 10, 12, 10, 11, BUILTIN_MATERIAL_IDS.WOOD_PLANK);
+    // Backstop concrete wall at z = 34..35 (3.4m..3.6m), CONCRETE penetrationDecay = 22/voxel
+    fillBox(vol, 4, 2, 34, 12, 10, 35, BUILTIN_MATERIAL_IDS.CONCRETE);
+
+    const sim = new SimulationWorld({ staticVolume: vol, gravityY: 0 });
+    try {
+      // Spawn a 2-voxel-thick dynamic wood target chunk behind the static wood wall at z = 2.0m..2.2m
+      const dynVol = new VoxelVolume({ sizeX: 8, sizeY: 8, sizeZ: 8, chunkSize: 16 });
+      fillBox(dynVol, 0, 0, 0, 5, 5, 1, BUILTIN_MATERIAL_IDS.WOOD_PLANK);
+      const body = sim.spawnDynamicVolume(dynVol, [0.6, 0.4, 2.0], [0, 0, 0, 1])!;
+      const bodyId = body.entityId;
+
+      // Fire from z = 0.2m toward +Z with initialEnergy = 30, maxDistanceMeters = 10:
+      // 1) Static wood wall (2 voxels * 5 = 10 energy spent) -> remaining 20
+      // 2) Dynamic wood chunk (2 voxels * 5 = 10 energy spent) -> remaining 10
+      // 3) Static concrete wall (penetrationDecay = 22/voxel -> 2 voxels = 44 > 10) -> stopped inside concrete
+      const pen = sim.raycastPenetration(0.85, 0.65, 0.2, 0, 0, 1, 30, 10);
+      expect(pen.segments.length).toBe(3);
+      expect(pen.segments[0].entityId).toBe(0);
+      expect(pen.segments[0].materialId).toBe(BUILTIN_MATERIAL_IDS.WOOD_PLANK);
+      expect(pen.segments[0].entryEnergyRatio).toBeCloseTo(1.0, 5);
+      expect(pen.segments[0].exitEnergyRatio).toBeCloseTo(20 / 30, 4);
+
+      expect(pen.segments[1].entityId).toBe(bodyId);
+      expect(pen.segments[1].materialId).toBe(BUILTIN_MATERIAL_IDS.WOOD_PLANK);
+      expect(pen.segments[1].entryDistanceMeters).toBeGreaterThan(
+        pen.segments[0].entryDistanceMeters + pen.segments[0].thicknessMeters,
+      );
+      expect(pen.segments[1].entryEnergyRatio).toBeCloseTo(20 / 30, 4);
+      expect(pen.segments[1].exitEnergyRatio).toBeCloseTo(10 / 30, 4);
+
+      expect(pen.segments[2].entityId).toBe(0);
+      expect(pen.segments[2].materialId).toBe(BUILTIN_MATERIAL_IDS.CONCRETE);
+      expect(pen.segments[2].entryDistanceMeters).toBeGreaterThan(
+        pen.segments[1].entryDistanceMeters + pen.segments[1].thicknessMeters,
+      );
+      expect(pen.segments[2].entryEnergyRatio).toBeCloseTo(10 / 30, 4);
+      expect(pen.segments[2].exitEnergyRatio).toBe(0);
+      expect(pen.stopped).toBe(true);
+    } finally {
+      sim.dispose();
+    }
+  });
 });

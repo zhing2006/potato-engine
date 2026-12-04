@@ -442,6 +442,7 @@ export class EngineRenderer {
     this.sky.dispose();
     this.textureArray.dispose();
     this.debrisMesh.geometry.dispose();
+    this.foreground.dispose();
     this.particles.dispose();
     this.vfx.dispose();
     this.audio.dispose();

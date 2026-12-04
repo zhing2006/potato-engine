@@ -3,7 +3,12 @@ import { FIXED_TIMESTEP_SEC, VOXEL_SIZE_METERS } from '../constants.ts';
 import type { DetachedIslandVolume } from '../destruction/connectivity.ts';
 import { type CarveSphereOptions, carveDestructionSphere } from '../destruction/destruction.ts';
 import { MaterialRegistry } from '../materials/material-registry.ts';
-import { raycastVolume } from '../raycast/dda.ts';
+import {
+  type PenetrationRaycastResult,
+  type PenetrationSegment,
+  raycastPenetration,
+  raycastVolume,
+} from '../raycast/dda.ts';
 import type { AABBBox, SweptMoveOptions, SweptMoveResult } from '../raycast/sweep-collision.ts';
 import { mergeSolidCuboids } from '../voxel/cuboid-merger.ts';
 import type { VoxelVolume } from '../voxel/voxel-volume.ts';
@@ -307,6 +312,205 @@ export class SimulationWorld {
       dirZ / len,
       maxDistanceMeters,
     );
+  }
+
+  /**
+   * Traces a penetrating bullet ray through both static voxel geometry and dynamic rigid voxel bodies
+   * in strict distance order, returning every solid segment traversed with exact entry/exit points,
+   * thickness, and remaining energy ratios.
+   */
+  raycastPenetration(
+    originX: number,
+    originY: number,
+    originZ: number,
+    dirX: number,
+    dirY: number,
+    dirZ: number,
+    initialEnergy: number,
+    maxDistanceMeters = 256,
+  ): PenetrationRaycastResult {
+    const staticRes = raycastPenetration(
+      this.staticVolume,
+      this.materials,
+      originX,
+      originY,
+      originZ,
+      dirX,
+      dirY,
+      dirZ,
+      initialEnergy,
+      maxDistanceMeters,
+    );
+    for (const seg of staticRes.segments) {
+      seg.entityId = 0;
+    }
+    if (this.bodies.size === 0 || initialEnergy <= 0) {
+      return staticRes;
+    }
+
+    const len = Math.hypot(dirX, dirY, dirZ);
+    if (len < 1e-9) return staticRes;
+    const ndx = dirX / len;
+    const ndy = dirY / len;
+    const ndz = dirZ / len;
+
+    const maxDynamicDist = staticRes.stopped
+      ? Math.hypot(
+          staticRes.stopPointMeters[0] - originX,
+          staticRes.stopPointMeters[1] - originY,
+          staticRes.stopPointMeters[2] - originZ,
+        )
+      : maxDistanceMeters;
+
+    const dynSegments: PenetrationSegment[] = [];
+    for (const { publicBody } of this.bodies.values()) {
+      if (
+        !rayReachesAabb(
+          originX,
+          originY,
+          originZ,
+          ndx,
+          ndy,
+          ndz,
+          maxDynamicDist,
+          publicBody.worldAabb,
+        )
+      ) {
+        continue;
+      }
+
+      const rot = publicBody.rotation;
+      const qx = rot[0];
+      const qy = rot[1];
+      const qz = rot[2];
+      const qw = rot[3];
+      const iqx = -qx;
+      const iqy = -qy;
+      const iqz = -qz;
+
+      const pos = publicBody.position;
+      const dx0 = originX - pos[0];
+      const dy0 = originY - pos[1];
+      const dz0 = originZ - pos[2];
+      const tx0 = 2 * (iqy * dz0 - iqz * dy0);
+      const ty0 = 2 * (iqz * dx0 - iqx * dz0);
+      const tz0 = 2 * (iqx * dy0 - iqy * dx0);
+      const lx = dx0 + qw * tx0 + (iqy * tz0 - iqz * ty0);
+      const ly = dy0 + qw * ty0 + (iqz * tx0 - iqx * tz0);
+      const lz = dz0 + qw * tz0 + (iqx * ty0 - iqy * tx0);
+
+      const tx1 = 2 * (iqy * ndz - iqz * ndy);
+      const ty1 = 2 * (iqz * ndx - iqx * ndz);
+      const tz1 = 2 * (iqx * ndy - iqy * ndx);
+      const ldx = ndx + qw * tx1 + (iqy * tz1 - iqz * ty1);
+      const ldy = ndy + qw * ty1 + (iqz * tx1 - iqx * tz1);
+      const ldz = ndz + qw * tz1 + (iqx * ty1 - iqy * tx1);
+
+      const dynRes = raycastPenetration(
+        publicBody.volume,
+        this.materials,
+        lx,
+        ly,
+        lz,
+        ldx,
+        ldy,
+        ldz,
+        initialEnergy,
+        maxDynamicDist,
+      );
+      for (const seg of dynRes.segments) {
+        const [wnx, wny, wnz] = rotateByQuat(
+          seg.entryNormal[0],
+          seg.entryNormal[1],
+          seg.entryNormal[2],
+          qx,
+          qy,
+          qz,
+          qw,
+        );
+        const exitDist = seg.entryDistanceMeters + seg.thicknessMeters;
+        dynSegments.push({
+          ...seg,
+          entityId: publicBody.entityId,
+          entryNormal: [wnx, wny, wnz],
+          entryPointMeters: [
+            originX + ndx * seg.entryDistanceMeters,
+            originY + ndy * seg.entryDistanceMeters,
+            originZ + ndz * seg.entryDistanceMeters,
+          ],
+          exitPointMeters: [
+            originX + ndx * exitDist,
+            originY + ndy * exitDist,
+            originZ + ndz * exitDist,
+          ],
+        });
+      }
+    }
+
+    if (dynSegments.length === 0) {
+      return staticRes;
+    }
+
+    // Merge static and dynamic segments in strict distance order and recompute cumulative energy decay
+    const merged = [...staticRes.segments, ...dynSegments].sort(
+      (a, b) => a.entryDistanceMeters - b.entryDistanceMeters,
+    );
+    const decayLut = this.materials.getCpuTables().penetrationDecay;
+    let energy = initialEnergy;
+    const outSegments: PenetrationSegment[] = [];
+
+    for (const seg of merged) {
+      const entryRatio = Math.max(0, Math.min(1, energy / initialEnergy));
+      const decayPerVoxel =
+        seg.materialId < decayLut.length
+          ? decayLut[seg.materialId]
+          : (this.materials.get(seg.materialId)?.penetrationDecay ?? 15);
+      const chordVoxels = seg.thicknessMeters / VOXEL_SIZE_METERS;
+      const cost =
+        !Number.isFinite(decayPerVoxel) || (seg.thicknessMeters === 0 && seg.exitEnergyRatio === 0)
+          ? Number.POSITIVE_INFINITY
+          : decayPerVoxel * chordVoxels;
+
+      if (energy <= cost) {
+        const frac = Number.isFinite(cost) && cost > 0 ? energy / cost : 0;
+        const penThick = seg.thicknessMeters * frac;
+        const stopDist = seg.entryDistanceMeters + penThick;
+        const stopPt: [number, number, number] = [
+          originX + ndx * stopDist,
+          originY + ndy * stopDist,
+          originZ + ndz * stopDist,
+        ];
+        outSegments.push({
+          ...seg,
+          thicknessMeters: penThick,
+          exitPointMeters: stopPt,
+          entryEnergyRatio: entryRatio,
+          exitEnergyRatio: 0,
+        });
+        return {
+          initialEnergy,
+          remainingEnergy: 0,
+          stopped: true,
+          stopPointMeters: stopPt,
+          segments: outSegments,
+        };
+      }
+
+      energy -= cost;
+      outSegments.push({
+        ...seg,
+        entryEnergyRatio: entryRatio,
+        exitEnergyRatio: Math.max(0, Math.min(1, energy / initialEnergy)),
+      });
+    }
+
+    return {
+      initialEnergy,
+      remainingEnergy: energy,
+      stopped: false,
+      stopPointMeters: staticRes.stopPointMeters,
+      segments: outSegments,
+    };
   }
 
   /**

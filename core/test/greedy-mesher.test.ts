@@ -70,13 +70,44 @@ describe.concurrent('Greedy Mesher geometry, culling & local UV invariants', () 
         const u2 = mesh.uvs[(baseV + 2) * 2];
         const v0 = mesh.uvs[baseV * 2 + 1];
         const v2 = mesh.uvs[(baseV + 2) * 2 + 1];
-        expect(u0).toBeCloseTo(2.7, 5);
-        expect(u2 - u0).toBeCloseTo(1.0, 5);
-        expect(v2 - v0).toBeCloseTo(1.0, 5);
+        // Every edge reaches 0.3 mm (0.0003 UV here) past the voxels, and the texture moves with it
+        expect(u0).toBeCloseTo(2.6997, 5);
+        expect(u2 - u0).toBeCloseTo(1.0006, 5);
+        expect(v2 - v0).toBeCloseTo(1.0006, 5);
         foundFullSpanQuad = true;
       }
     }
     expect(foundFullSpanQuad).toBe(true);
+  });
+
+  test('pushes every opaque quad edge out by 0.3 mm so neighbouring quads overlap', () => {
+    const registry = new MaterialRegistry(true);
+    const vol = new VoxelVolume({ sizeX: 16, sizeY: 16, sizeZ: 16, chunkSize: 16 });
+    // Two materials side by side along X on one slab: their +Y faces meet at x = 0.5 m and cannot merge
+    fillBox(vol, 2, 4, 2, 4, 4, 5, BUILTIN_MATERIAL_IDS.CONCRETE);
+    fillBox(vol, 5, 4, 2, 7, 4, 5, BUILTIN_MATERIAL_IDS.RED_BRICK);
+
+    const mesh = greedyMeshChunk(vol, 0, 0, 0, registry, false)!;
+    const tops: { xs: number[]; zs: number[] }[] = [];
+    for (let q = 0; q < mesh.quadCount; q++) {
+      const baseV = q * 4;
+      if (mesh.normals[baseV * 3 + 1] !== 1) continue;
+      const xs: number[] = [];
+      const zs: number[] = [];
+      for (let k = 0; k < 4; k++) {
+        xs.push(mesh.positions[(baseV + k) * 3]);
+        zs.push(mesh.positions[(baseV + k) * 3 + 2]);
+      }
+      tops.push({ xs, zs });
+    }
+    tops.sort((a, b) => Math.min(...a.xs) - Math.min(...b.xs));
+    expect(tops).toHaveLength(2);
+    const [a, b] = tops;
+    // Both quads reach 0.3 mm past the shared edge at x = 0.5 m, so they overlap there
+    expect(Math.max(...a.xs)).toBeCloseTo(0.5003, 6);
+    expect(Math.min(...b.xs)).toBeCloseTo(0.4997, 6);
+    expect(Math.min(...a.xs)).toBeCloseTo(0.1997, 6);
+    expect(Math.max(...a.zs)).toBeCloseTo(0.6003, 6);
   });
 
   test('culls internal faces across adjacent chunk boundaries while keeping outer faces intact', () => {

@@ -187,6 +187,15 @@ let uvScratch = new Float32Array(quadCap * 8);
 let matScratch = new Float32Array(quadCap * 12);
 let idxScratch = new Uint32Array(quadCap * 6);
 
+/**
+ * How far, in voxels, every quad edge is pushed out (0.3 mm at 0.1 m voxels), so neighbouring quads overlap and
+ * leave no rasterization crack. GPUs place vertices to a 256th of a pixel; at 1080p and a 70 degree field of view
+ * 0.3 mm still covers that out to about 60 m on a surface seen face-on, while up close it grows a block by less
+ * than a pixel. Seen at a grazing angle the overlap shrinks along the view, so a far floor seam can still let a
+ * rare pixel through to the sky; the composite pass verifies and heals those against the voxel volume.
+ */
+const QUAD_OVERLAP_VOXELS = 0.003;
+
 function growQuadScratch(): void {
   quadCap *= 2;
   const growF32 = (old: Float32Array, len: number) => {
@@ -669,19 +678,37 @@ function greedyMeshSurfaceFast(
             const iy0 = originVoxelY + c1;
             const iz0 = originVoxelZ + c2;
 
+            // Close the cracks where quads meet: a quad's corner lying on another quad's edge (a T-junction)
+            // rasterizes with its own rounding, so a pixel on the shared line can be covered by neither quad
+            // and show whatever lies behind the wall. Every edge is pushed out by a hair, so the quads of a
+            // surface overlap and the faces at an edge reach just past each other. Glass is left exact, so it
+            // is never blended twice.
+            const grow = transmissivePass ? 0 : QUAD_OVERLAP_VOXELS;
+            // Unit steps along the quad's width (u) and height (v)
+            const u0 = du0 / width;
+            const u1 = du1 / width;
+            const u2 = du2 / width;
+            const v0 = dv0 / height;
+            const v1 = dv1 / height;
+            const v2 = dv2 / height;
+            const uLo = -grow;
+            const uHi = width + grow;
+            const vLo = -grow;
+            const vHi = height + grow;
+
             const pOff = quadCount * 12;
-            posScratch[pOff] = ix0 * VOXEL_SIZE_METERS;
-            posScratch[pOff + 1] = iy0 * VOXEL_SIZE_METERS;
-            posScratch[pOff + 2] = iz0 * VOXEL_SIZE_METERS;
-            posScratch[pOff + 3] = (ix0 + du0) * VOXEL_SIZE_METERS;
-            posScratch[pOff + 4] = (iy0 + du1) * VOXEL_SIZE_METERS;
-            posScratch[pOff + 5] = (iz0 + du2) * VOXEL_SIZE_METERS;
-            posScratch[pOff + 6] = (ix0 + du0 + dv0) * VOXEL_SIZE_METERS;
-            posScratch[pOff + 7] = (iy0 + du1 + dv1) * VOXEL_SIZE_METERS;
-            posScratch[pOff + 8] = (iz0 + du2 + dv2) * VOXEL_SIZE_METERS;
-            posScratch[pOff + 9] = (ix0 + dv0) * VOXEL_SIZE_METERS;
-            posScratch[pOff + 10] = (iy0 + dv1) * VOXEL_SIZE_METERS;
-            posScratch[pOff + 11] = (iz0 + dv2) * VOXEL_SIZE_METERS;
+            posScratch[pOff] = (ix0 + u0 * uLo + v0 * vLo) * VOXEL_SIZE_METERS;
+            posScratch[pOff + 1] = (iy0 + u1 * uLo + v1 * vLo) * VOXEL_SIZE_METERS;
+            posScratch[pOff + 2] = (iz0 + u2 * uLo + v2 * vLo) * VOXEL_SIZE_METERS;
+            posScratch[pOff + 3] = (ix0 + u0 * uHi + v0 * vLo) * VOXEL_SIZE_METERS;
+            posScratch[pOff + 4] = (iy0 + u1 * uHi + v1 * vLo) * VOXEL_SIZE_METERS;
+            posScratch[pOff + 5] = (iz0 + u2 * uHi + v2 * vLo) * VOXEL_SIZE_METERS;
+            posScratch[pOff + 6] = (ix0 + u0 * uHi + v0 * vHi) * VOXEL_SIZE_METERS;
+            posScratch[pOff + 7] = (iy0 + u1 * uHi + v1 * vHi) * VOXEL_SIZE_METERS;
+            posScratch[pOff + 8] = (iz0 + u2 * uHi + v2 * vHi) * VOXEL_SIZE_METERS;
+            posScratch[pOff + 9] = (ix0 + u0 * uLo + v0 * vHi) * VOXEL_SIZE_METERS;
+            posScratch[pOff + 10] = (iy0 + u1 * uLo + v1 * vHi) * VOXEL_SIZE_METERS;
+            posScratch[pOff + 11] = (iz0 + u2 * uLo + v2 * vHi) * VOXEL_SIZE_METERS;
 
             normScratch[pOff] = normalX;
             normScratch[pOff + 1] = normalY;
@@ -696,27 +723,30 @@ function greedyMeshSurfaceFast(
             normScratch[pOff + 10] = normalY;
             normScratch[pOff + 11] = normalZ;
 
-            const dU = (swapUv ? height : width) * metersPerVoxelUv;
-            const dV = (swapUv ? width : height) * metersPerVoxelUv;
+            // Texture coordinates follow world position, so the pushed-out edges carry them along unchanged
+            const uvU0 = uvOriginU + (swapUv ? vLo : uLo) * metersPerVoxelUv;
+            const uvU1 = uvOriginU + (swapUv ? vHi : uHi) * metersPerVoxelUv;
+            const uvV0 = uvOriginV + (swapUv ? uLo : vLo) * metersPerVoxelUv;
+            const uvV1 = uvOriginV + (swapUv ? uHi : vHi) * metersPerVoxelUv;
             const uvOff = quadCount * 8;
             if (swapUv) {
-              uvScratch[uvOff] = uvOriginU;
-              uvScratch[uvOff + 1] = uvOriginV;
-              uvScratch[uvOff + 2] = uvOriginU;
-              uvScratch[uvOff + 3] = uvOriginV + dV;
-              uvScratch[uvOff + 4] = uvOriginU + dU;
-              uvScratch[uvOff + 5] = uvOriginV + dV;
-              uvScratch[uvOff + 6] = uvOriginU + dU;
-              uvScratch[uvOff + 7] = uvOriginV;
+              uvScratch[uvOff] = uvU0;
+              uvScratch[uvOff + 1] = uvV0;
+              uvScratch[uvOff + 2] = uvU0;
+              uvScratch[uvOff + 3] = uvV1;
+              uvScratch[uvOff + 4] = uvU1;
+              uvScratch[uvOff + 5] = uvV1;
+              uvScratch[uvOff + 6] = uvU1;
+              uvScratch[uvOff + 7] = uvV0;
             } else {
-              uvScratch[uvOff] = uvOriginU;
-              uvScratch[uvOff + 1] = uvOriginV;
-              uvScratch[uvOff + 2] = uvOriginU + dU;
-              uvScratch[uvOff + 3] = uvOriginV;
-              uvScratch[uvOff + 4] = uvOriginU + dU;
-              uvScratch[uvOff + 5] = uvOriginV + dV;
-              uvScratch[uvOff + 6] = uvOriginU;
-              uvScratch[uvOff + 7] = uvOriginV + dV;
+              uvScratch[uvOff] = uvU0;
+              uvScratch[uvOff + 1] = uvV0;
+              uvScratch[uvOff + 2] = uvU1;
+              uvScratch[uvOff + 3] = uvV0;
+              uvScratch[uvOff + 4] = uvU1;
+              uvScratch[uvOff + 5] = uvV1;
+              uvScratch[uvOff + 6] = uvU0;
+              uvScratch[uvOff + 7] = uvV1;
             }
 
             matScratch[pOff] = texLayer;

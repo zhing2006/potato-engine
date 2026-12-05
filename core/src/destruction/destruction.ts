@@ -34,6 +34,8 @@ export interface CarveSphereOptions extends ConnectivitySplitOptions {
 
 export interface CarveResult {
   carvedCount: number;
+  /** Each material the carve removed at least one voxel of, once. */
+  carvedMaterials: number[];
   boundsVoxel: [number, number, number, number, number, number] | null;
   removedSamples: MicroDebrisPiece[];
   detachedIslands: DetachedIslandVolume[];
@@ -203,6 +205,7 @@ function carveSphereUnbatched(
   const bricksY = volume.bricksY;
 
   let carvedCount = 0;
+  const carvedMaterials: number[] = [];
   let bMinX = Number.POSITIVE_INFINITY;
   let bMinY = Number.POSITIVE_INFINITY;
   let bMinZ = Number.POSITIVE_INFINITY;
@@ -290,6 +293,7 @@ function carveSphereUnbatched(
           if (effectivePower >= durability * 0.45) {
             volume.setVoxel(x, y, z, AIR_MATERIAL_ID);
             carvedCount++;
+            if (!carvedMaterials.includes(matId)) carvedMaterials.push(matId);
             if (x < bMinX) bMinX = x;
             if (y < bMinY) bMinY = y;
             if (z < bMinZ) bMinZ = z;
@@ -330,6 +334,7 @@ function carveSphereUnbatched(
   if (carvedCount === 0) {
     return {
       carvedCount: 0,
+      carvedMaterials,
       boundsVoxel: null,
       removedSamples: [],
       detachedIslands: [],
@@ -395,6 +400,7 @@ function carveSphereUnbatched(
 
   return {
     carvedCount,
+    carvedMaterials,
     boundsVoxel: [bMinX, bMinY, bMinZ, bMaxX, bMaxY, bMaxZ],
     removedSamples,
     detachedIslands,

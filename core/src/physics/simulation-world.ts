@@ -627,6 +627,8 @@ export class SimulationWorld {
     options: CarveSphereOptions & { impulseStrength?: number } = {},
   ): {
     totalCarved: number;
+    /** Each material removed from the static world or any dynamic body, once. */
+    carvedMaterials: number[];
     spawnedBodyIds: number[];
     staticBoundsVoxel: [number, number, number, number, number, number] | null;
   } {
@@ -648,6 +650,7 @@ export class SimulationWorld {
       { ...options, groundAnchorAtYZero: true },
     );
 
+    const carvedMaterials = [...staticRes.carvedMaterials];
     if (staticRes.carvedCount > 0) {
       totalCarved += staticRes.carvedCount;
       const bounds = staticRes.boundsVoxel!;
@@ -747,6 +750,9 @@ export class SimulationWorld {
 
       if (dynRes.carvedCount > 0) {
         totalCarved += dynRes.carvedCount;
+        for (const m of dynRes.carvedMaterials) {
+          if (!carvedMaterials.includes(m)) carvedMaterials.push(m);
+        }
         b.meshRevision = ++this.nextMeshRevision;
         b.dominantAlbedo = computeDominantAlbedo(b.volume, this.materials);
         this.pendingEvents.push({
@@ -808,7 +814,12 @@ export class SimulationWorld {
       );
     }
 
-    return { totalCarved, spawnedBodyIds, staticBoundsVoxel: staticRes.boundsVoxel };
+    return {
+      totalCarved,
+      carvedMaterials,
+      spawnedBodyIds,
+      staticBoundsVoxel: staticRes.boundsVoxel,
+    };
   }
 
   /**

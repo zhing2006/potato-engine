@@ -321,6 +321,23 @@ describe.concurrent('Teardown connectivity island splitting & Rapier rigid-body 
     expect(serializeVolumeBinary(carve(8))).not.toEqual(serializeVolumeBinary(a));
   });
 
+  test('a carve reports each material it removed, once, and none it only came near', () => {
+    const registry = new MaterialRegistry(true);
+    const v = new VoxelVolume({ sizeX: 48, sizeY: 48, sizeZ: 48, chunkSize: 16 });
+    fillBox(v, 0, 0, 0, 47, 47, 47, BUILTIN_MATERIAL_IDS.RED_BRICK);
+    // A plank inside the 1.2 m sphere at the centre, concrete well outside it
+    fillBox(v, 22, 22, 22, 25, 25, 25, BUILTIN_MATERIAL_IDS.WOOD_PLANK);
+    fillBox(v, 0, 0, 0, 3, 3, 3, BUILTIN_MATERIAL_IDS.CONCRETE);
+    const res = carveDestructionSphere(v, registry, 2.4, 2.4, 2.4, 1.2, {
+      power: 1e6,
+      exposeDamagedCrust: false,
+      checkConnectivity: false,
+    });
+    expect([...res.carvedMaterials].sort((x, y) => x - y)).toEqual(
+      [BUILTIN_MATERIAL_IDS.RED_BRICK, BUILTIN_MATERIAL_IDS.WOOD_PLANK].sort((x, y) => x - y),
+    );
+  });
+
   test('mergeBrickOccupancyCuboids produces non-overlapping cuboids whose union exactly equals the 8x8x8 occupancy mask', () => {
     const occ = new Uint8Array(512);
     // Construct a cratered L-shape + floating corner voxel + thin 1-voxel floor slab

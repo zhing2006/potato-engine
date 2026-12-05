@@ -726,7 +726,8 @@ export class SimulationWorld {
     for (const rec of existingRecords) {
       const b = rec.publicBody;
       const [minX, minY, minZ, maxX, maxY, maxZ] = b.worldAabb;
-      const pad = radiusMeters + 0.4;
+      // A ragged blast reaches up to `roughness` past its radius (see `carveDestructionSphere`)
+      const pad = radiusMeters * (1 + Math.max(0, Math.min(0.8, options.roughness ?? 0))) + 0.4;
       if (
         worldX < minX - pad ||
         worldX > maxX + pad ||

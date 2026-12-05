@@ -15,11 +15,46 @@ import {
   type VfxLayerDefinition,
   type VfxParticles,
 } from './vfx-types.ts';
-import { GROWTH_SLOT_DIMS } from './volume-atlas.ts';
+import {
+  GROWTH_SLOT_COUNT,
+  GROWTH_SLOT_DIMS,
+  slotSizeFor,
+  VOLUME_ATLAS_CELLS,
+} from './volume-atlas.ts';
 import type { VolumeGrowthParams, VolumeRequest } from './volume-renderer.ts';
 
 /** Most effect volumes drawn at once; past it the ones looking smallest on screen are left out. */
 export const MAX_DRAWN_VOLUMES = 32;
+/**
+ * Picks the volumes to draw: the ones looking largest on screen first, at most `MAX_DRAWN_VOLUMES`, skipping any
+ * whose atlas slot no longer fits once the larger-looking ones have taken theirs. Without the atlas check the
+ * renderer would hand out slots in the order the effects were played, so a fire across the map could keep a
+ * nearby explosion out of the atlas.
+ */
+export function selectDrawnVolumes(
+  candidates: ReadonlyArray<{ layer: { request: VolumeRequest | null }; priority: number }>,
+): VolumeRequest[] {
+  const sorted = [...candidates].sort((a, b) => b.priority - a.priority);
+  let atlasCellsLeft = VOLUME_ATLAS_CELLS ** 3;
+  let growthSlotsLeft = GROWTH_SLOT_COUNT;
+  const picked: VolumeRequest[] = [];
+  for (const { layer } of sorted) {
+    if (picked.length >= MAX_DRAWN_VOLUMES) break;
+    const request = layer.request;
+    if (!request) continue;
+    if (request.growth) {
+      if (growthSlotsLeft === 0) continue;
+      growthSlotsLeft--;
+    } else {
+      const side = slotSizeFor(request.dims);
+      if (side === null || side ** 3 > atlasCellsLeft) continue;
+      atlasCellsLeft -= side ** 3;
+    }
+    picked.push(request);
+  }
+  return picked;
+}
+
 /** Effect lights closer together than this share one light. */
 const LIGHT_MERGE_METERS = 2;
 /** Longest an effect light may reach: it casts shadows, and every surface in range traces a ray toward it. */
@@ -508,12 +543,7 @@ export class VfxSystem {
       }
     }
 
-    // At most MAX_DRAWN_VOLUMES volumes: the ones looking largest on screen
-    if (candidates.length > MAX_DRAWN_VOLUMES) {
-      candidates.sort((a, b) => b.priority - a.priority);
-      candidates.length = MAX_DRAWN_VOLUMES;
-    }
-    for (const { layer } of candidates) this.volumes.push(layer.request!);
+    for (const request of selectDrawnVolumes(candidates)) this.volumes.push(request);
 
     mergeLights(lightSources, this.lights);
     return { volumes: this.volumes, particles: this.particleLists, lights: this.lights };

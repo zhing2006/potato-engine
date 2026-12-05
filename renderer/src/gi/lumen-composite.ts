@@ -51,6 +51,13 @@ import {
   EXPOSURE_METER_WIDTH,
 } from '../sky/auto-exposure.ts';
 import { ACES_FIT } from '../sky/tone-curve.ts';
+import { cloudSunShadow } from './lumen-cloud-shadow.ts';
+import {
+  HEIGHT_FOG_SKY_DISTANCE_METERS,
+  heightFogInscatter,
+  heightFogTransmittance,
+} from './lumen-height-fog.ts';
+import { localFogAlongRay } from './lumen-local-fog.ts';
 import { LOCAL_LIGHT_SHADOW_STEPS } from './lumen-local-lights.ts';
 import { nearMeshIvec2 } from './lumen-mesh-ao-passes.ts';
 import { sampleMeshSunShadow } from './lumen-mesh-shadow.ts';
@@ -286,7 +293,9 @@ export function createCompositeQuad(
         );
         If(sunVis.clear.equal(uint(1)), () => {
           const meshLit = sampleMeshSunShadow(ctx, relPosSample.xyz, worldNormal);
-          sunLight.assign(ctx.uSunColor.mul(sunVis.transmittance).mul(meshLit));
+          sunLight.assign(
+            ctx.uSunColor.mul(sunVis.transmittance).mul(meshLit).mul(cloudSunShadow(ctx, worldPos)),
+          );
         });
       });
 
@@ -548,6 +557,39 @@ export function createCompositeQuad(
       );
       debugWeight.assign(vec3(fresnel));
       debugRoughness.assign(0.0);
+    });
+
+    // 5. Fog between the camera and the nearest surface (the glass, when there is one in front): the local fog
+    // banks first, then the height fog over everything. The sky is fogged as if it stood far away, and the
+    // endless ground below the horizon where a ray meets world height 0. The glass reflection layer is dimmed
+    // alike, so the volume resolve that takes it back out of the frame stays consistent.
+    const groundDist = max(ctx.uCameraPos.y, float(0.0)).div(max(viewDir.y.negate(), float(1e-4)));
+    const skyDist = select(
+      viewDir.y.lessThan(0.0),
+      min(groundDist, float(HEIGHT_FOG_SKY_DISTANCE_METERS)),
+      float(HEIGHT_FOG_SKY_DISTANCE_METERS),
+    );
+    const fogDistance = select(
+      underGlass.equal(uint(1)),
+      glassSample.w,
+      select(isSurface.equal(uint(1)), opaqueDist, skyDist),
+    ).toVar();
+    If(ctx.uLocalFogCount.greaterThan(0), () => {
+      const banks = localFogAlongRay(ctx, viewDir, fogDistance);
+      const bankT = banks.transmittance.toVar();
+      outColor.assign(outColor.mul(bankT).add(banks.inscatter.mul(float(1.0).sub(bankT))));
+      if (volumeOutputs) {
+        glassReflectionOut.xyz.assign(glassReflectionOut.xyz.mul(bankT));
+      }
+    });
+    If(ctx.uFogEnabled.greaterThan(0.5), () => {
+      const fogT = heightFogTransmittance(ctx, viewDir, fogDistance).toVar();
+      outColor.assign(
+        outColor.mul(fogT).add(heightFogInscatter(ctx, viewDir).mul(float(1.0).sub(fogT))),
+      );
+      if (volumeOutputs) {
+        glassReflectionOut.xyz.assign(glassReflectionOut.xyz.mul(fogT));
+      }
     });
 
     // Linear HDR before exposure, kept inside what a half-float target holds. The debug views write what they

@@ -23,6 +23,13 @@ export interface CarveSphereOptions extends ConnectivitySplitOptions {
   exposeDamagedCrust?: boolean;
   /** Whether to run 3D connectivity Flood-Fill to detach floating islands. */
   checkConnectivity?: boolean;
+  /**
+   * How ragged the hole is: the radius swings by up to this share either way with a noise pattern fixed in the
+   * world, in chunks about half a meter across over a finer grain (0, the default, is a clean sphere).
+   */
+  roughness?: number;
+  /** Picks the raggedness pattern, so blasts at one spot need not break alike. */
+  roughnessSeed?: number;
 }
 
 export interface CarveResult {
@@ -31,6 +38,64 @@ export interface CarveResult {
   removedSamples: MicroDebrisPiece[];
   detachedIslands: DetachedIslandVolume[];
   microDebris: MicroDebrisPiece[];
+}
+
+/**
+ * Lump sizes in voxels of the two octaves that make a carve ragged, and the weight of the coarse one: broken
+ * chunks a few voxels across with a little finer breakup, not single-voxel speckle along the edge.
+ */
+const ROUGH_COARSE_VOXELS = 5;
+const ROUGH_FINE_VOXELS = 2.5;
+const ROUGH_COARSE_WEIGHT = 0.8;
+/** Stretches the summed noise, which bunches up around its middle, back out toward -1..1. */
+const ROUGH_STRETCH = 3.2;
+
+/** A value in 0..1 from an integer lattice point and a seed; integer arithmetic, so every client agrees. */
+function latticeHash3(x: number, y: number, z: number, seed: number): number {
+  let h =
+    Math.imul(x, 0x8da6b343) ^
+    Math.imul(y, 0xd8163841) ^
+    Math.imul(z, 0xcb1ab31f) ^
+    Math.imul(seed, 0x165667b1);
+  h = Math.imul(h ^ (h >>> 15), 0x2c1b3c6d);
+  h = Math.imul(h ^ (h >>> 12), 0x297a2d39);
+  return ((h ^ (h >>> 15)) >>> 0) / 4294967296;
+}
+
+function valueNoise3(x: number, y: number, z: number, seed: number): number {
+  const ix = Math.floor(x);
+  const iy = Math.floor(y);
+  const iz = Math.floor(z);
+  const fx = x - ix;
+  const fy = y - iy;
+  const fz = z - iz;
+  const ux = fx * fx * (3 - 2 * fx);
+  const uy = fy * fy * (3 - 2 * fy);
+  const uz = fz * fz * (3 - 2 * fz);
+  const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
+  const plane = (zz: number) =>
+    lerp(
+      lerp(latticeHash3(ix, iy, zz, seed), latticeHash3(ix + 1, iy, zz, seed), ux),
+      lerp(latticeHash3(ix, iy + 1, zz, seed), latticeHash3(ix + 1, iy + 1, zz, seed), ux),
+      uy,
+    );
+  return lerp(plane(iz), plane(iz + 1), uz);
+}
+
+/** What a ragged carve multiplies its radius by toward a point, in voxels: 1 plus up to `roughness` either way. */
+export function roughCarveRadiusFactor(
+  x: number,
+  y: number,
+  z: number,
+  roughness: number,
+  seed: number,
+): number {
+  const n =
+    valueNoise3(x / ROUGH_COARSE_VOXELS, y / ROUGH_COARSE_VOXELS, z / ROUGH_COARSE_VOXELS, seed) *
+      ROUGH_COARSE_WEIGHT +
+    valueNoise3(x / ROUGH_FINE_VOXELS, y / ROUGH_FINE_VOXELS, z / ROUGH_FINE_VOXELS, seed + 1) *
+      (1 - ROUGH_COARSE_WEIGHT);
+  return 1 + roughness * Math.max(-1, Math.min(1, (n - 0.5) * ROUGH_STRETCH));
 }
 
 /** Maximum number of carved voxels returned as ejected rubble chips per carve. */
@@ -111,8 +176,11 @@ function carveSphereUnbatched(
   const cx = centerMetersX * INV_VOXEL_SIZE;
   const cy = centerMetersY * INV_VOXEL_SIZE;
   const cz = centerMetersZ * INV_VOXEL_SIZE;
+  const roughness = Math.max(0, Math.min(0.8, options.roughness ?? 0));
+  const roughSeed = options.roughnessSeed ?? 0;
+  const crustWidth = exposeCrust ? 1.15 : 0;
   const rVox = Math.max(0.6, radiusMeters * INV_VOXEL_SIZE);
-  const outerVox = exposeCrust ? rVox + 1.15 : rVox;
+  const outerVox = rVox * (1 + roughness) + crustWidth;
   const rVox2 = rVox * rVox;
   const invRVox2 = 1 / rVox2;
   const outerVox2 = outerVox * outerVox;
@@ -192,11 +260,33 @@ function carveSphereUnbatched(
         const d2 = dx * dx + dyz2;
         if (d2 > outerVox2) continue;
 
+        // The hole's radius here; a ragged one also narrows the reach of the damaged crust around it
+        let r2 = rVox2;
+        let invR2 = invRVox2;
+        if (roughness > 0) {
+          // The noise is read where the voxel's direction from the center meets the clean sphere, so the
+          // radius depends on direction alone and the hole stays one piece, never a pocket off on its own
+          const toSphere = rVox / Math.max(Math.sqrt(d2), 1e-6);
+          const r =
+            rVox *
+            roughCarveRadiusFactor(
+              cx + dx * toSphere,
+              cy + dy * toSphere,
+              cz + dz * toSphere,
+              roughness,
+              roughSeed,
+            );
+          const reach = r + crustWidth;
+          if (d2 > reach * reach) continue;
+          r2 = r * r;
+          invR2 = 1 / r2;
+        }
+
         const durability =
           matId < lutLen ? durabilityLut[matId] : (registry.get(matId)?.durability ?? 50);
 
-        if (d2 <= rVox2) {
-          const effectivePower = power * (1 - d2 * invRVox2 * 0.65);
+        if (d2 <= r2) {
+          const effectivePower = power * (1 - d2 * invR2 * 0.65);
           if (effectivePower >= durability * 0.45) {
             volume.setVoxel(x, y, z, AIR_MATERIAL_ID);
             carvedCount++;

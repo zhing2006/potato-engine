@@ -80,6 +80,15 @@ const LIGHT_TEXEL_MOON_DISC = 4;
 const DISC_RADIANCE_LIMIT = 30000;
 
 const LUMA = [0.2126, 0.7152, 0.0722] as const;
+/**
+ * Share of the light a clear day puts on level ground (the sky's and the key body's) that a full cloud deck lets
+ * through as its own even light; a thick deck lets through less, a thin bright one more.
+ */
+const OVERCAST_TRANSMISSION = 0.4;
+/** Colour of the cloud deck's light, of luminance 1: a neutral grey with a touch of blue. */
+const OVERCAST_TINT = [0.971, 1.001, 1.072] as const;
+/** What is left of the Sun's and the Moon's discs behind a full cloud deck. */
+const OVERCAST_DISC = 0.2;
 
 /** Palo Alto Airport, the reference site the light model was tuned at. */
 export const DEFAULT_SKY_LOCATION: SkyLocation = {
@@ -180,6 +189,8 @@ export class AtmosphereSky {
   private readonly uUnitScale = uniform(7.5);
   private readonly uGroundAlbedo = uniform(0.3);
   private readonly uSkyIntensity = uniform(1);
+  private readonly uOvercast = uniform(0);
+  private readonly uKeySaturation = uniform(1);
 
   private readonly uKeyDir = uniform(new Vector3(0, 1, 0));
   private readonly uKeyScale = uniform(1);
@@ -393,6 +404,8 @@ export class AtmosphereSky {
     this.uMoonFullOverPhase.value = state.moonFullOverPhase;
     this.uGlow.value = state.glow;
     this.uSkyIntensity.value = skyIntensity;
+    this.uOvercast.value = Math.max(0, Math.min(1, this.lightParams.overcast));
+    this.uKeySaturation.value = Math.max(0, Math.min(1, this.lightParams.keyColorSaturation));
     this.bakeDirty = true;
   }
 
@@ -594,7 +607,7 @@ export class AtmosphereSky {
       vec2(0.0),
       this.uSkyDirA,
     ).toConst();
-    const skyLum = this.scattered(
+    const clear = this.scattered(
       vec3(transfer.get('luminance')),
       () =>
         vec3(
@@ -603,7 +616,15 @@ export class AtmosphereSky {
           ),
         ),
       this.towardBodyA(rayDir),
-    )
+    );
+    // The cloud deck is the CIE overcast sky: grey, three times as bright overhead as at the horizon, with a
+    // zenith of 9/7 of its light on level ground
+    const overcast = vec3(...OVERCAST_TINT).mul(
+      this.overcastGroundLight()
+        .mul(9 / 7)
+        .mul(rayDir.y.mul(2.0).add(1.0).div(3.0)),
+    );
+    const skyLum = mix(clear, overcast, this.uOvercast)
       .mul(this.uSkyIntensity)
       .add(this.skyGlow(rayDir));
     return skyLum.mul(this.uUnitScale);
@@ -701,20 +722,54 @@ export class AtmosphereSky {
       .mul(this.uGlow);
   }
 
-  /** Direct light, sky light and ground bounce at ground level, as luminance factors in atmosphere units. */
-  private surfaceLight(): { key: Vec3Node; sky: Vec3Node; bounce: Vec3Node } {
+  /**
+   * The clear day's direct light on a surface facing the key body and sky light on level ground, as luminance
+   * factors in atmosphere units, before `skyIntensity` and the night glow.
+   */
+  private clearSurfaceLight(): { key: Vec3Node; sky: Vec3Node } {
     const up = vec3(0.0, 1.0, 0.0);
     const split = getSplitIlluminance(this.uObserverUnit, this.uKeyDir, this.uKeyDir).toConst();
     const key = vec3(split.get('direct')).mul(this.uKeyScale).div(Math.PI).toConst();
-    const glowIlluminance = vec3(0.913, 1.0, 1.25)
-      .add(vec3(1.345, 0.941, 0.565).mul(0.1))
-      .mul(this.uGlow);
     const sky = this.scattered(
       vec3(getIndirectIlluminance(this.uObserverUnit, up, this.uSkyDirA)),
       () => vec3(getIndirectIlluminance(this.uObserverUnit, up, this.uSkyDirB)),
     )
-      .mul(this.uSkyIntensity)
       .div(Math.PI)
+      .toConst();
+    return { key, sky };
+  }
+
+  /**
+   * Luminance factor of the cloud deck's light on level ground, before `skyIntensity`: what it lets through of
+   * the clear day's sky light and direct light there.
+   */
+  private overcastGroundLight(): FloatNode {
+    const { key, sky } = this.clearSurfaceLight();
+    const cosZenith = max(this.uKeyDir.y, float(0.0));
+    return dot(key.mul(cosZenith).add(sky), vec3(...LUMA)).mul(OVERCAST_TRANSMISSION);
+  }
+
+  /** A body's light with only `keyColorSaturation` of the colour the air gives it, at the same luminance. */
+  private keyColour(light: Vec3Node): Vec3Node {
+    return mix(vec3(dot(light, vec3(...LUMA))), light, this.uKeySaturation);
+  }
+
+  /** What the cloud deck leaves of a disc. */
+  private overcastDiscDimming(): FloatNode {
+    return mix(float(1.0), float(OVERCAST_DISC), this.uOvercast);
+  }
+
+  /** Direct light, sky light and ground bounce at ground level, as luminance factors in atmosphere units. */
+  private surfaceLight(): { key: Vec3Node; sky: Vec3Node; bounce: Vec3Node } {
+    const clear = this.clearSurfaceLight();
+    const key = this.keyColour(clear.key).toConst();
+    const clearSky = clear.sky;
+    const glowIlluminance = vec3(0.913, 1.0, 1.25)
+      .add(vec3(1.345, 0.941, 0.565).mul(0.1))
+      .mul(this.uGlow);
+    const overcastSky = vec3(...OVERCAST_TINT).mul(this.overcastGroundLight());
+    const sky = mix(clearSky, overcastSky, this.uOvercast)
+      .mul(this.uSkyIntensity)
       .add(glowIlluminance)
       .toConst();
     const cosZenith = max(this.uKeyDir.y, float(0.0));
@@ -788,10 +843,18 @@ export class AtmosphereSky {
             out.assign(light.bounce.mul(this.uUnitScale));
           })
           .ElseIf(pix.x.lessThan(LIGHT_TEXEL_SUN_DISC + 0.5), () => {
-            out.assign(this.discRadiance(this.uSunDir, this.uSunDisc));
+            out.assign(
+              this.keyColour(this.discRadiance(this.uSunDir, this.uSunDisc)).mul(
+                this.overcastDiscDimming(),
+              ),
+            );
           })
           .ElseIf(pix.x.lessThan(LIGHT_TEXEL_MOON_DISC + 0.5), () => {
-            out.assign(this.discRadiance(this.uMoonDir, this.uMoonDisc));
+            out.assign(
+              this.keyColour(this.discRadiance(this.uMoonDir, this.uMoonDisc)).mul(
+                this.overcastDiscDimming(),
+              ),
+            );
           });
       });
       return vec4(out, float(1.0));

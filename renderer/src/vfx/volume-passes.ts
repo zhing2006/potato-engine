@@ -56,6 +56,7 @@ import {
   type Vector2,
   ZeroFactor,
 } from 'three/webgpu';
+import { cloudSunShadow } from '../gi/lumen-cloud-shadow.ts';
 import { createGpuRayHelpers } from '../gi/lumen-ray-trace.ts';
 import { LUMEN_PROBE_SAMPLE_CONFIG, type LumenPassContext } from '../gi/lumen-types.ts';
 import { createVoxelSamplingHelpers } from '../gi/lumen-voxel-sampling.ts';
@@ -664,7 +665,12 @@ export function createVolumeLightingComputeFn(
           SUN_RAY_STEPS,
         );
         If(sunRay.clear.equal(uint(1)), () => {
-          sun.assign(ctx.uSunColor.mul(sunRay.transmittance).mul(VOLUME_SUN_SCATTER));
+          sun.assign(
+            ctx.uSunColor
+              .mul(sunRay.transmittance)
+              .mul(VOLUME_SUN_SCATTER)
+              .mul(cloudSunShadow(ctx, position)),
+          );
         });
         If(volume.selfShadow.mul(shared.uSelfShadow).greaterThan(0.5), () => {
           const depthAlong = (dir: Node<'vec3'>, reach: number) => {

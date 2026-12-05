@@ -442,6 +442,33 @@ export function createLumenUniforms() {
     /** Reference exposure over the current one, for overlays whose colours are authored for the reference exposure. */
     uOverlayGain: uniform(1.0),
     uReflectionDebugView: uniform(0),
+    // Exponential height fog (see `lumen-height-fog.ts`)
+    uFogEnabled: uniform(0),
+    uFogDensity: uniform(0.02),
+    uFogBaseHeight: uniform(0.0),
+    uFogFalloff: uniform(0.1),
+    uFogStart: uniform(0.0),
+    uFogColor: uniform(new Vector3(1, 1, 1)),
+    uFogSunScatter: uniform(0.3),
+    uFogAnisotropy: uniform(0.6),
+    uFogMaxOpacity: uniform(1.0),
+    /** Seconds of wall-clock time, wrapped, for what drifts with the wind (cloud shadows, fog banks). */
+    uEnvTime: uniform(0.0),
+    // Cloud shadows (see `lumen-cloud-shadow.ts`)
+    uCloudEnabled: uniform(0.0),
+    uCloudCoverage: uniform(0.5),
+    uCloudDensity: uniform(0.8),
+    uCloudInvScale: uniform(1 / 60),
+    uCloudSoftness: uniform(0.35),
+    uCloudHeight: uniform(600.0),
+    uCloudWind: uniform(new Vector2(3, 1)),
+    // Local fog banks (see `lumen-local-fog.ts`)
+    uLocalFogCount: uniform(0),
+    uLocalFogAlbedo: uniform(new Vector3(0.9, 0.92, 0.95)),
+    uLocalFogSunScatter: uniform(0.6),
+    uLocalFogNoiseStrength: uniform(0.7),
+    uLocalFogNoiseInvScale: uniform(1 / 7),
+    uLocalFogWind: uniform(new Vector2(0.6, 0.2)),
     // Last frame's camera, for finding where a reflection was on screen
     uPrevCameraPos: uniform(new Vector3()),
     uPrevCamForward: uniform(new Vector3(0, 0, -1)),
@@ -507,6 +534,8 @@ export interface LumenPassContext extends LumenUniforms {
   readonly meshShadowTex: Texture;
   /** Point and spot lights, `LOCAL_LIGHT_VEC4_COUNT` vec4s each (layout in `packLocalLights`). */
   readonly localLights: StorageBufferNode<'vec4'>;
+  /** Local fog banks, `LOCAL_FOG_VEC4_COUNT` vec4s each (layout in `packLocalFogVolumes`). */
+  readonly localFogVolumes: StorageBufferNode<'vec4'>;
   materialProp(mat: Node<'uint'>, slot: 0 | 1 | 2 | 3): Node<'vec4'>;
 }
 

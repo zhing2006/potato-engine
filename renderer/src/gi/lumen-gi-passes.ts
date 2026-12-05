@@ -30,6 +30,7 @@ import {
   vec4,
 } from 'three/tsl';
 import type { Node, StorageBufferNode } from 'three/webgpu';
+import { cloudSunShadow } from './lumen-cloud-shadow.ts';
 import {
   LOCAL_LIGHT_GI_SHADOW_STEPS,
   LOCAL_LIGHT_SHADOW_STEPS,
@@ -274,7 +275,7 @@ export function createForegroundProbeSampleComputeFn(
     // curve, so an object held up looks like one of the same colour standing in the world
     const directSun = select(
       sunVis.clear.equal(uint(1)),
-      ctx.uSunColor.mul(sunVis.transmittance),
+      ctx.uSunColor.mul(sunVis.transmittance).mul(cloudSunShadow(ctx, ctx.uFgAnchor)),
       vec3(0.0),
     );
     targetWriteNode.element(uint(1)).assign(vec4(directSun, float(1.0)));
@@ -436,7 +437,12 @@ export function createWorldCacheComputeFn(
               If(nDotS.greaterThan(0.01), () => {
                 const sunVis = traceVisibilityRay(hitPos, ctx.uSunDir, float(72.0), 160);
                 If(sunVis.clear.equal(uint(1)), () => {
-                  directLit.assign(ctx.uSunColor.mul(nDotS).mul(sunVis.transmittance));
+                  directLit.assign(
+                    ctx.uSunColor
+                      .mul(nDotS)
+                      .mul(sunVis.transmittance)
+                      .mul(cloudSunShadow(ctx, hitPos)),
+                  );
                 });
               });
               directLit.addAssign(
@@ -637,7 +643,12 @@ export function createScreenGiComputeFn(
             If(hNdotS.greaterThan(0.01), () => {
               const sunVis = traceVisibilityRay(hitPos, ctx.uSunDir, float(72.0), 160);
               If(sunVis.clear.equal(uint(1)), () => {
-                bounceSun.assign(ctx.uSunColor.mul(hNdotS).mul(sunVis.transmittance));
+                bounceSun.assign(
+                  ctx.uSunColor
+                    .mul(hNdotS)
+                    .mul(sunVis.transmittance)
+                    .mul(cloudSunShadow(ctx, hitPos)),
+                );
               });
             });
 

@@ -30,6 +30,7 @@ import {
   vec4,
 } from 'three/tsl';
 import type { Node, StorageBufferNode, StorageTexture } from 'three/webgpu';
+import { cloudSunShadow } from './lumen-cloud-shadow.ts';
 import { LOCAL_LIGHT_GI_SHADOW_STEPS, localLightPickNoise } from './lumen-local-lights.ts';
 import { createGpuRayHelpers } from './lumen-ray-trace.ts';
 import {
@@ -317,7 +318,12 @@ export function createReflectionComputeFn(
           If(hitNDotS.greaterThan(0.01), () => {
             const hitVis = traceVisibilityRay(hitPos, ctx.uSunDir, float(72.0), 128);
             If(hitVis.clear.equal(uint(1)), () => {
-              hitSun.assign(ctx.uSunColor.mul(hitNDotS).mul(hitVis.transmittance));
+              hitSun.assign(
+                ctx.uSunColor
+                  .mul(hitNDotS)
+                  .mul(hitVis.transmittance)
+                  .mul(cloudSunShadow(ctx, hitPos)),
+              );
             });
           });
           const hitGi = sampleProbeCache(hitPos, reflHit.hitNormal, LUMEN_PROBE_SAMPLE_CONFIG);

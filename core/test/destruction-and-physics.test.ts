@@ -1,6 +1,7 @@
 import { beforeAll, describe, expect, test } from 'vitest';
 import {
   BUILTIN_MATERIAL_IDS,
+  carveDestructionSphere,
   extractDisconnectedIslands,
   fillBox,
   initPhysicsEngine,
@@ -280,6 +281,44 @@ describe.concurrent('Teardown connectivity island splitting & Rapier rigid-body 
     expect(serializeVolumeBinary(batched)).toEqual(serializeVolumeBinary(plain));
     expect(batched.estimateMemoryBytes()).toBe(plain.estimateMemoryBytes());
     expect(batched.isMacroNonEmpty(0, 0, 0)).toBe(plain.isMacroNonEmpty(0, 0, 0));
+  });
+
+  test('a ragged carve reaches past and falls short of its radius within the roughness, the same way for a seed', () => {
+    const registry = new MaterialRegistry(true);
+    const radiusVox = 12;
+    const roughness = 0.4;
+    const carve = (seed: number) => {
+      const v = new VoxelVolume({ sizeX: 48, sizeY: 48, sizeZ: 48, chunkSize: 16 });
+      fillBox(v, 0, 0, 0, 47, 47, 47, BUILTIN_MATERIAL_IDS.RED_BRICK);
+      carveDestructionSphere(v, registry, 2.4, 2.4, 2.4, radiusVox * VOXEL_SIZE_METERS, {
+        power: 1e6,
+        exposeDamagedCrust: false,
+        checkConnectivity: false,
+        roughness,
+        roughnessSeed: seed,
+      });
+      return v;
+    };
+    const a = carve(7);
+    let farthestCarved = 0;
+    let nearestKept = Number.POSITIVE_INFINITY;
+    for (let z = 0; z < 48; z++) {
+      for (let y = 0; y < 48; y++) {
+        for (let x = 0; x < 48; x++) {
+          const d = Math.hypot(x + 0.5 - 24, y + 0.5 - 24, z + 0.5 - 24);
+          if (a.getVoxel(x, y, z) === BUILTIN_MATERIAL_IDS.AIR)
+            farthestCarved = Math.max(farthestCarved, d);
+          else nearestKept = Math.min(nearestKept, d);
+        }
+      }
+    }
+    // Bulges beyond the clean sphere and bites inside it, never past the roughness either way
+    expect(farthestCarved).toBeGreaterThan(radiusVox * 1.15);
+    expect(farthestCarved).toBeLessThanOrEqual(radiusVox * (1 + roughness));
+    expect(nearestKept).toBeLessThan(radiusVox * 0.85);
+    expect(nearestKept).toBeGreaterThanOrEqual(radiusVox * (1 - roughness));
+    expect(serializeVolumeBinary(carve(7))).toEqual(serializeVolumeBinary(a));
+    expect(serializeVolumeBinary(carve(8))).not.toEqual(serializeVolumeBinary(a));
   });
 
   test('mergeBrickOccupancyCuboids produces non-overlapping cuboids whose union exactly equals the 8x8x8 occupancy mask', () => {

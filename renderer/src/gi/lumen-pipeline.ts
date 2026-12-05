@@ -60,6 +60,7 @@ import {
 import { VolumeRenderer } from '../vfx/volume-renderer.ts';
 import type { GpuVoxelBufferSync } from './gpu-voxel-buffer.ts';
 import { BloomChain, type BloomParams, DEFAULT_BLOOM_PARAMS } from './lumen-bloom.ts';
+import { type CloudShadowParams, DEFAULT_CLOUD_SHADOW_PARAMS } from './lumen-cloud-shadow.ts';
 import {
   createCompositeQuad,
   createMeterQuad,
@@ -74,6 +75,17 @@ import {
   createScreenGiComputeFn,
   createWorldCacheComputeFn,
 } from './lumen-gi-passes.ts';
+import { DEFAULT_HEIGHT_FOG_PARAMS, type HeightFogParams } from './lumen-height-fog.ts';
+import {
+  DEFAULT_LOCAL_FOG_PARAMS,
+  LOCAL_FOG_FLOATS,
+  LOCAL_FOG_VEC4_COUNT,
+  type LocalFogParams,
+  type LocalFogVolume,
+  localFogReach,
+  MAX_LOCAL_FOG_VOLUMES,
+  packLocalFogVolumes,
+} from './lumen-local-fog.ts';
 import {
   compareLocalLights,
   computePackedLocalLightBounds,
@@ -133,6 +145,19 @@ import {
 import type { WorldCacheGridSpec } from './world-cache-grid.ts';
 
 export { type BloomParams, DEFAULT_BLOOM_PARAMS } from './lumen-bloom.ts';
+export { type CloudShadowParams, DEFAULT_CLOUD_SHADOW_PARAMS } from './lumen-cloud-shadow.ts';
+export {
+  DEFAULT_HEIGHT_FOG_PARAMS,
+  HEIGHT_FOG_SKY_DISTANCE_METERS,
+  type HeightFogParams,
+} from './lumen-height-fog.ts';
+export {
+  DEFAULT_LOCAL_FOG_PARAMS,
+  type LocalFogParams,
+  type LocalFogVolume,
+  localFogOpticalDepth,
+  MAX_LOCAL_FOG_VOLUMES,
+} from './lumen-local-fog.ts';
 export { type LocalLight, MAX_LOCAL_LIGHTS } from './lumen-local-lights.ts';
 
 /** A whole number from 1 to `max`; anything else falls back to the nearest end. */
@@ -301,6 +326,29 @@ export class LumenGiPipeline {
     MAX_LOCAL_LIGHTS * LOCAL_LIGHT_VEC4_COUNT,
   ).toReadOnly();
 
+  // Local fog banks (see `lumen-local-fog.ts`)
+  private localFogVolumes: readonly LocalFogVolume[] = [];
+  private localFogParams: LocalFogParams = {
+    ...DEFAULT_LOCAL_FOG_PARAMS,
+    albedo: [...DEFAULT_LOCAL_FOG_PARAMS.albedo],
+    windMetersPerSecond: [...DEFAULT_LOCAL_FOG_PARAMS.windMetersPerSecond],
+  };
+  private readonly localFogArray = new Float32Array(MAX_LOCAL_FOG_VOLUMES * LOCAL_FOG_FLOATS);
+  private readonly localFogAttr = new StorageBufferAttribute(this.localFogArray, 4);
+  private readonly localFogNode = storage(
+    this.localFogAttr,
+    'vec4',
+    MAX_LOCAL_FOG_VOLUMES * LOCAL_FOG_VEC4_COUNT,
+  ).toReadOnly();
+  private cloudShadowParams: CloudShadowParams = {
+    ...DEFAULT_CLOUD_SHADOW_PARAMS,
+    windMetersPerSecond: [...DEFAULT_CLOUD_SHADOW_PARAMS.windMetersPerSecond],
+  };
+  private readonly envClockStartMs = performance.now();
+  /** Bit i set when bank i was in view and packed last frame; banks out of view cost the shader nothing. */
+  private localFogInView = 0;
+  private localFogDirty = true;
+
   private _giSmoothness = 0.5;
   private cacheSteadyAlpha = 0.0387;
   private targetMaxHistory = 96.0;
@@ -350,6 +398,10 @@ export class LumenGiPipeline {
   private compositeLayersQuadB?: QuadMesh;
   private bloomEnabled = true;
   private bloomParams: BloomParams = { ...DEFAULT_BLOOM_PARAMS };
+  private heightFogParams: HeightFogParams = {
+    ...DEFAULT_HEIGHT_FOG_PARAMS,
+    color: [...DEFAULT_HEIGHT_FOG_PARAMS.color],
+  };
   private readonly meterTarget: RenderTarget;
   private meterQuad?: QuadMesh;
 
@@ -623,6 +675,108 @@ export class LumenGiPipeline {
     this.uniforms.uBloomThreshold.value = this.bloomParams.threshold;
     this.uniforms.uBloomKnee.value = this.bloomParams.threshold * this.bloomParams.knee;
     this.uniforms.uBloomRadius.value = this.bloomParams.radius;
+  }
+
+  get heightFog(): Readonly<HeightFogParams> {
+    return this.heightFogParams;
+  }
+
+  /** Changes the exponential height fog (off by default); parameters left out keep their current values. */
+  setHeightFog(params: Partial<HeightFogParams>): void {
+    const next = { ...this.heightFogParams, ...params };
+    next.color = [...(params.color ?? this.heightFogParams.color)];
+    this.heightFogParams = next;
+    const u = this.uniforms;
+    u.uFogEnabled.value = next.enabled ? 1 : 0;
+    u.uFogDensity.value = Math.max(0, next.density);
+    u.uFogBaseHeight.value = next.baseHeightMeters;
+    u.uFogFalloff.value = Math.max(0, next.heightFalloff);
+    u.uFogStart.value = Math.max(0, next.startDistanceMeters);
+    u.uFogColor.value.set(next.color[0], next.color[1], next.color[2]);
+    u.uFogSunScatter.value = Math.max(0, next.sunScatter);
+    u.uFogAnisotropy.value = Math.max(-0.95, Math.min(0.95, next.sunAnisotropy));
+    u.uFogMaxOpacity.value = Math.max(0, Math.min(1, next.maxOpacity));
+  }
+
+  get localFog(): Readonly<LocalFogParams> {
+    return this.localFogParams;
+  }
+
+  /** The local fog banks drawn, up to `MAX_LOCAL_FOG_VOLUMES`. */
+  get localFogBanks(): readonly LocalFogVolume[] {
+    return this.localFogVolumes;
+  }
+
+  /** Replaces the local fog banks (see `lumen-local-fog.ts`); those past `MAX_LOCAL_FOG_VOLUMES` are dropped. */
+  setLocalFogVolumes(volumes: readonly LocalFogVolume[]): void {
+    this.localFogVolumes = volumes.slice(0, MAX_LOCAL_FOG_VOLUMES);
+    this.uploadLocalFog();
+  }
+
+  /** Changes how the local fog banks look; parameters left out keep their current values. */
+  setLocalFog(params: Partial<LocalFogParams>): void {
+    const next = { ...this.localFogParams, ...params };
+    next.albedo = [...(params.albedo ?? this.localFogParams.albedo)];
+    next.windMetersPerSecond = [
+      ...(params.windMetersPerSecond ?? this.localFogParams.windMetersPerSecond),
+    ];
+    this.localFogParams = next;
+    const u = this.uniforms;
+    u.uLocalFogAlbedo.value.set(next.albedo[0], next.albedo[1], next.albedo[2]);
+    u.uLocalFogSunScatter.value = Math.max(0, next.sunScatter);
+    u.uLocalFogNoiseStrength.value = Math.max(0, Math.min(1, next.noiseStrength));
+    u.uLocalFogNoiseInvScale.value = 1 / Math.max(0.1, next.noiseScaleMeters);
+    u.uLocalFogWind.value.set(next.windMetersPerSecond[0], next.windMetersPerSecond[1]);
+    this.uploadLocalFog();
+  }
+
+  private uploadLocalFog(): void {
+    this.localFogDirty = true;
+    this.syncLocalFogInView();
+  }
+
+  /** Packs the banks whose reach touches the view frustum, when that set changed since last time. */
+  private syncLocalFogInView(): void {
+    let inView = 0;
+    if (this.localFogParams.enabled) {
+      for (let i = 0; i < this.localFogVolumes.length; i++) {
+        const v = this.localFogVolumes[i];
+        _fogReach.center.set(v.center[0], v.center[1], v.center[2]);
+        _fogReach.radius = localFogReach(v);
+        if (this.viewFrustum.intersectsSphere(_fogReach)) inView |= 1 << i;
+      }
+    }
+    if (inView === this.localFogInView && !this.localFogDirty) return;
+    this.localFogInView = inView;
+    this.localFogDirty = false;
+    const count = packLocalFogVolumes(
+      this.localFogVolumes,
+      this.localFogArray,
+      (_, i) => (inView & (1 << i)) !== 0,
+    );
+    this.localFogAttr.needsUpdate = true;
+    this.uniforms.uLocalFogCount.value = count;
+  }
+
+  get cloudShadow(): Readonly<CloudShadowParams> {
+    return this.cloudShadowParams;
+  }
+
+  /** Changes the drifting cloud shadows (off by default); parameters left out keep their current values. */
+  setCloudShadow(params: Partial<CloudShadowParams>): void {
+    const next = { ...this.cloudShadowParams, ...params };
+    next.windMetersPerSecond = [
+      ...(params.windMetersPerSecond ?? this.cloudShadowParams.windMetersPerSecond),
+    ];
+    this.cloudShadowParams = next;
+    const u = this.uniforms;
+    u.uCloudEnabled.value = next.enabled ? 1 : 0;
+    u.uCloudCoverage.value = Math.max(0, Math.min(1, next.coverage));
+    u.uCloudDensity.value = Math.max(0, Math.min(1, next.density));
+    u.uCloudInvScale.value = 1 / Math.max(1, next.scaleMeters);
+    u.uCloudSoftness.value = Math.max(0.001, Math.min(1, next.softness));
+    u.uCloudHeight.value = next.heightMeters;
+    u.uCloudWind.value.set(next.windMetersPerSecond[0], next.windMetersPerSecond[1]);
   }
 
   /**
@@ -968,6 +1122,8 @@ export class LumenGiPipeline {
       this.markWorldEdited();
     }
     this.uniforms.uFrameIndex.value = this.frameCounter++;
+    // Wrapped well before float precision runs out; a wrap is a jump in the drift once an hour
+    this.uniforms.uEnvTime.value = ((performance.now() - this.envClockStartMs) / 1000) % 3600;
     this.syncLocalLights();
 
     // Smoothly relax back to configured steady-state probe blend & SVGF history depth
@@ -1152,6 +1308,7 @@ export class LumenGiPipeline {
       this.uniforms.uCurrViewProj.value,
       camera.coordinateSystem,
     );
+    this.syncLocalFogInView();
     const drawVolumes =
       this.uniforms.uReflectionDebugView.value === 0 && this.volumes.prepareDraw(this.viewFrustum);
 
@@ -1264,6 +1421,7 @@ export class LumenGiPipeline {
       meshAoMaskTex: this.meshAoMaskTex,
       meshShadowTex: this.meshShadow.target.texture,
       localLights: this.localLightNode,
+      localFogVolumes: this.localFogNode,
       materialProp: (mat, slot) => readMaterialProp(this.gpuBuffers, mat, slot),
     };
   }
@@ -2128,3 +2286,4 @@ const _up = new Vector3();
 const _clearCol = new Color();
 const _viewProjection = new Matrix4();
 const _meshReach = new Sphere();
+const _fogReach = new Sphere();

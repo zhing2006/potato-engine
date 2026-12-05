@@ -13,7 +13,7 @@ import {
   CONNECTIVITY_UNREACHED,
   computeConnectivity,
 } from '../src/vfx/connectivity.ts';
-import { positionAt, VfxSystem } from '../src/vfx/vfx-system.ts';
+import { positionAt, selectDrawnVolumes, VfxSystem } from '../src/vfx/vfx-system.ts';
 import { effectBoxOrigin, evaluateCurve, type VfxEffectDefinition } from '../src/vfx/vfx-types.ts';
 import { slotSizeFor, VolumeAtlasAllocator } from '../src/vfx/volume-atlas.ts';
 import { brickIntersectsShape, type VolumeRequest } from '../src/vfx/volume-renderer.ts';
@@ -92,6 +92,28 @@ describe.concurrent('Effect lights, volume atlas and effect paths', () => {
     // Once every small slot is free again the 64-cell slot is whole
     for (const s of small.slice(0, 64)) atlas.release(s!);
     expect(atlas.allocate(64)).toEqual(large[3]);
+  });
+
+  test('volumes that look largest get atlas room first, and the ones that no longer fit are left out', () => {
+    const volume = (id: number, side: number, priority: number) => ({
+      layer: {
+        request: { id, dims: [side, side, side], growth: null } as unknown as VolumeRequest,
+      },
+      priority,
+    });
+    // Eight distant 64-cell fires fill the atlas on their own; played after them, a nearby explosion and a
+    // small nearby puff must still be drawn
+    const candidates = [
+      ...Array.from({ length: 8 }, (_, i) => volume(i, 64, 0.1 + i * 0.01)),
+      volume(100, 64, 2),
+      volume(101, 32, 1.5),
+    ];
+    const ids = selectDrawnVolumes(candidates).map((r) => r.id);
+    expect(ids.slice(0, 2)).toEqual([100, 101]);
+    // The explosion and the puff leave room for six 64-cell fires (the puff takes one eighth of one)
+    expect(ids.length).toBe(8);
+    expect(ids).not.toContain(0);
+    expect(ids).not.toContain(1);
   });
 
   test('a box takes the smallest slot its longest side fits', () => {

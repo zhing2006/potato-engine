@@ -28,6 +28,18 @@ export interface SkyLightParams {
   nightLightBoost: number;
   /** Zenith luminance in cd/m^2 of the glow that man-made light gives the night sky (default 0.0043). */
   nightSkyGlowNits: number;
+  /**
+   * How much of the sky a grey cloud deck hides, from 0 (clear, the default) to 1 (overcast). The sky turns grey
+   * and its light comes evenly from above, carrying part of what the clear day would put on the ground; the Sun's
+   * disc dims behind it. The direct light is left to `sunIntensity`, for the Sun breaking through the gaps.
+   */
+  overcast: number;
+  /**
+   * How much of the colour the air gives the direct light and the discs is kept: 1 (the default) is the
+   * physical colour, golden with the Sun low; 0 is white light of the same luminance. Light breaking through an
+   * overcast reads far less golden than a clear morning's.
+   */
+  keyColorSaturation: number;
 }
 
 export const DEFAULT_SKY_LIGHT_PARAMS: SkyLightParams = {
@@ -35,6 +47,8 @@ export const DEFAULT_SKY_LIGHT_PARAMS: SkyLightParams = {
   skyIntensity: 1,
   nightLightBoost: 10,
   nightSkyGlowNits: 0.0043,
+  overcast: 0,
+  keyColorSaturation: 1,
 };
 
 export interface SkyBody {

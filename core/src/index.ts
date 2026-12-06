@@ -5,6 +5,7 @@ export * from './importers/glb-parser.ts';
 export * from './importers/mesh-voxelizer.ts';
 export * from './importers/vox-parser.ts';
 export * from './materials/material-registry.ts';
+export * from './physics/presentation-world.ts';
 export * from './physics/simulation-world.ts';
 export * from './raycast/dda.ts';
 export * from './raycast/sweep-collision.ts';

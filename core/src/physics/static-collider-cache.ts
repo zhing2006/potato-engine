@@ -12,7 +12,13 @@ import {
 import type { MicroDebrisPiece } from '../destruction/connectivity.ts';
 import { mergeBrickOccupancyCuboids } from '../voxel/cuboid-merger.ts';
 import type { VoxelVolume } from '../voxel/voxel-volume.ts';
-import type { InternalBodyRecord } from './physics-types.ts';
+
+export interface StaticColliderBodyLike {
+  readonly rigidBody: RAPIER.RigidBody;
+  readonly publicBody: {
+    readonly worldAabb: readonly [number, number, number, number, number, number];
+  };
+}
 
 const BRICK_METERS = BRICK_SIZE * VOXEL_SIZE_METERS; // 0.8m
 const INV_BRICK_METERS = 1 / BRICK_METERS;
@@ -79,7 +85,7 @@ export class StaticColliderCache {
     staticVolume: VoxelVolume,
     physicsWorld: RAPIER.World,
     fixedAnchorBody: RAPIER.RigidBody,
-    bodies: Iterable<InternalBodyRecord>,
+    bodies: Iterable<StaticColliderBodyLike>,
   ): void {
     const indirection = staticVolume.indirection;
     const bricksX = staticVolume.bricksX;
@@ -181,7 +187,7 @@ export class StaticColliderCache {
   evictFar(
     staticVolume: VoxelVolume,
     physicsWorld: RAPIER.World,
-    bodies: Iterable<InternalBodyRecord>,
+    bodies: Iterable<StaticColliderBodyLike>,
   ): void {
     const brickCount = staticVolume.indirection.length;
     const neededWords = (brickCount + 31) >>> 5;
@@ -234,7 +240,7 @@ export class StaticColliderCache {
   invalidateBrickIndices(
     _staticVolume: VoxelVolume,
     physicsWorld: RAPIER.World,
-    bodies: Iterable<InternalBodyRecord>,
+    bodies: Iterable<StaticColliderBodyLike>,
     brickIndices: Iterable<number>,
     boundsVoxel: [number, number, number, number, number, number],
   ): void {
@@ -258,7 +264,7 @@ export class StaticColliderCache {
   invalidateForPieces(
     staticVolume: VoxelVolume,
     physicsWorld: RAPIER.World,
-    bodies: Iterable<InternalBodyRecord>,
+    bodies: Iterable<StaticColliderBodyLike>,
     pieces: readonly MicroDebrisPiece[],
   ): void {
     let mMinX = Number.POSITIVE_INFINITY;
@@ -290,7 +296,7 @@ export class StaticColliderCache {
   invalidateInBounds(
     staticVolume: VoxelVolume,
     physicsWorld: RAPIER.World,
-    bodies: Iterable<InternalBodyRecord>,
+    bodies: Iterable<StaticColliderBodyLike>,
     boundsVoxel: [number, number, number, number, number, number],
   ): void {
     if (this.staticBrickColliders.size > 0) {
@@ -328,7 +334,7 @@ export class StaticColliderCache {
   }
 
   private wakeBodiesNearBounds(
-    bodies: Iterable<InternalBodyRecord>,
+    bodies: Iterable<StaticColliderBodyLike>,
     boundsVoxel: [number, number, number, number, number, number],
   ): void {
     const wakePad = 1.0;

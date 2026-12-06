@@ -30,6 +30,12 @@ export interface CarveSphereOptions extends ConnectivitySplitOptions {
   roughness?: number;
   /** Picks the raggedness pattern, so blasts at one spot need not break alike. */
   roughnessSeed?: number;
+  /**
+   * When true, carves voxels regardless of material `destructible` flag or `durability` threshold,
+   * and does not treat non-destructible materials as permanent mid-air anchors during connectivity
+   * checks (ground anchoring and any explicit `isAnchoredMaterial` predicate still apply).
+   */
+  ignoreDestructible?: boolean;
 }
 
 export interface CarveResult {
@@ -174,6 +180,7 @@ function carveSphereUnbatched(
   const power = options.power ?? 150;
   const exposeCrust = options.exposeDamagedCrust ?? true;
   const checkConn = options.checkConnectivity ?? true;
+  const ignoreDestructible = options.ignoreDestructible === true;
 
   const cx = centerMetersX * INV_VOXEL_SIZE;
   const cy = centerMetersY * INV_VOXEL_SIZE;
@@ -255,9 +262,11 @@ function carveSphereUnbatched(
               ];
         if (matId === AIR_MATERIAL_ID) continue;
 
-        const isDestructible =
-          matId < lutLen ? destructibleLut[matId] !== 0 : registry.isDestructible(matId);
-        if (!isDestructible) continue;
+        if (!ignoreDestructible) {
+          const isDestructible =
+            matId < lutLen ? destructibleLut[matId] !== 0 : registry.isDestructible(matId);
+          if (!isDestructible) continue;
+        }
 
         const dx = x + 0.5 - cx;
         const d2 = dx * dx + dyz2;
@@ -290,7 +299,7 @@ function carveSphereUnbatched(
 
         if (d2 <= r2) {
           const effectivePower = power * (1 - d2 * invR2 * 0.65);
-          if (effectivePower >= durability * 0.45) {
+          if (ignoreDestructible || effectivePower >= durability * 0.45) {
             volume.setVoxel(x, y, z, AIR_MATERIAL_ID);
             carvedCount++;
             if (!carvedMaterials.includes(matId)) carvedMaterials.push(matId);
@@ -384,12 +393,14 @@ function carveSphereUnbatched(
 
   if (checkConn) {
     const customAnchor = options.isAnchoredMaterial;
-    const isAnchoredMaterial = customAnchor
-      ? (matId: number) =>
-          !(matId < lutLen ? destructibleLut[matId] !== 0 : registry.isDestructible(matId)) ||
-          customAnchor(matId)
-      : (matId: number) =>
-          !(matId < lutLen ? destructibleLut[matId] !== 0 : registry.isDestructible(matId));
+    const isAnchoredMaterial = ignoreDestructible
+      ? customAnchor
+      : customAnchor
+        ? (matId: number) =>
+            !(matId < lutLen ? destructibleLut[matId] !== 0 : registry.isDestructible(matId)) ||
+            customAnchor(matId)
+        : (matId: number) =>
+            !(matId < lutLen ? destructibleLut[matId] !== 0 : registry.isDestructible(matId));
     const split = extractDisconnectedIslands(volume, bMinX, bMinY, bMinZ, bMaxX, bMaxY, bMaxZ, {
       ...options,
       isAnchoredMaterial,

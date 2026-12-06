@@ -2,7 +2,11 @@ import { INV_VOXEL_SIZE, type VoxelEditTracker, type VoxelVolume } from '@potato
 import type { LocalLight } from '../gi/lumen-local-lights.ts';
 import { CONNECTIVITY_UNITS_PER_CELL } from './connectivity.ts';
 import { ConnectivityField, ConnectivityService } from './connectivity-field.ts';
-import { PARTICLE_CELL_SIZES, type ParticleInstance } from './particle-renderer.ts';
+import {
+  MAX_PARTICLES_PER_SIZE,
+  PARTICLE_CELL_SIZES,
+  type ParticleInstance,
+} from './particle-renderer.ts';
 import {
   effectBoxOrigin,
   effectDuration,
@@ -105,6 +109,51 @@ export interface VfxBoxDescription {
   startTime: number;
 }
 
+export interface SolidBlockSpawn {
+  position: Vec3Tuple;
+  velocity: Vec3Tuple;
+  /** Linear RGB albedo in [0..1]. */
+  color: Vec3Tuple;
+  /** Optional per-block lifetime in seconds (overrides options.lifeSec). */
+  lifeSec?: number;
+  /** Optional emissive glow strength. Defaults to 0. */
+  glow?: number;
+}
+
+export interface SolidBlockBurstOptions {
+  /** Block size in meters, aligned to `PARTICLE_CELL_SIZES`. Defaults to 0.05. */
+  cellSize?: (typeof PARTICLE_CELL_SIZES)[number];
+  gravity?: number;
+  drag?: number;
+  bounce?: number;
+  friction?: number;
+  lifeSec?: number;
+  /** When true, blocks rest on solid voxels until `lifeSec` expires. Defaults to true. */
+  settle?: boolean;
+  startTime?: number;
+}
+
+interface TransientBlock {
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  startTime: number;
+  life: number;
+  simSteps: number;
+  settled: boolean;
+  gravity: number;
+  drag: number;
+  bounce: number;
+  friction: number;
+  settle: boolean;
+  sizeIndex: number;
+  cell: number;
+  instance: ParticleInstance;
+}
+
 interface ParticleState {
   x0: number;
   y0: number;
@@ -198,6 +247,7 @@ export class VfxSystem {
   private time = 0;
   private readonly volumes: VolumeRequest[] = [];
   private readonly particleLists: ParticleInstance[][] = PARTICLE_CELL_SIZES.map(() => []);
+  private readonly transientBlocks: TransientBlock[] = [];
   private readonly lights: LocalLight[] = [];
   private readonly connectivity = new ConnectivityService();
   private worldVolume: VoxelVolume | null = null;
@@ -210,6 +260,57 @@ export class VfxSystem {
 
   get activeCount(): number {
     return this.effects.size;
+  }
+
+  get activeBlockCount(): number {
+    return this.transientBlocks.length;
+  }
+
+  /**
+   * Spawns transient per-block colored solid particles rendered through the shared `ParticleRenderer`
+   * (bouncing and settling against the static voxel world).
+   */
+  spawnSolidBlocks(blocks: readonly SolidBlockSpawn[], options: SolidBlockBurstOptions = {}): void {
+    if (blocks.length === 0) return;
+    const cell = options.cellSize ?? 0.05;
+    const sizeIndex = Math.max(0, PARTICLE_CELL_SIZES.indexOf(cell));
+    const gravity = options.gravity ?? 15.0;
+    const drag = Math.max(0, options.drag ?? 0.5);
+    const bounce = Math.min(1, Math.max(0, options.bounce ?? 0.35));
+    const friction = Math.min(1, Math.max(0, options.friction ?? 0.65));
+    const defaultLife = Math.max(0.05, options.lifeSec ?? 6.0);
+    const settle = options.settle !== false;
+    const startTime = options.startTime ?? this.time;
+
+    for (const b of blocks) {
+      const color: [number, number, number] = [b.color[0], b.color[1], b.color[2]];
+      const glow = Math.max(0, b.glow ?? 0);
+      this.transientBlocks.push({
+        x: b.position[0],
+        y: b.position[1],
+        z: b.position[2],
+        vx: b.velocity[0],
+        vy: b.velocity[1],
+        vz: b.velocity[2],
+        startTime,
+        life: Math.max(0.05, b.lifeSec ?? defaultLife),
+        simSteps: 0,
+        settled: false,
+        gravity,
+        drag,
+        bounce,
+        friction,
+        settle,
+        sizeIndex,
+        cell,
+        instance: { x: b.position[0], y: b.position[1], z: b.position[2], color, glow },
+      });
+    }
+
+    const overflow = this.transientBlocks.length - MAX_PARTICLES_PER_SIZE;
+    if (overflow > 0) {
+      this.transientBlocks.splice(0, overflow);
+    }
   }
 
   /** Starts an effect; returns a handle for `stop`. */
@@ -312,6 +413,7 @@ export class VfxSystem {
 
   clear(): void {
     for (const effect of this.effects.values()) this.drop(effect);
+    this.transientBlocks.length = 0;
   }
 
   /** Boxes of all enabled volume layers of a playing effect, for a viewer; empty once it has ended. */
@@ -544,9 +646,90 @@ export class VfxSystem {
     }
 
     for (const request of selectDrawnVolumes(candidates)) this.volumes.push(request);
+    this.updateTransientBlocks(time, isSolid);
 
     mergeLights(lightSources, this.lights);
     return { volumes: this.volumes, particles: this.particleLists, lights: this.lights };
+  }
+
+  private updateTransientBlocks(
+    time: number,
+    isSolid: (x: number, y: number, z: number) => boolean,
+  ): void {
+    const blocks = this.transientBlocks;
+    if (blocks.length === 0) return;
+
+    const dt = PARTICLE_SIM_STEP;
+    let write = 0;
+    for (let i = 0; i < blocks.length; i++) {
+      const b = blocks[i];
+      const age = time - b.startTime;
+      if (age >= b.life) continue;
+      if (age >= 0) {
+        const targetSteps = Math.floor((age + 1e-9) / dt);
+        const steps = Math.min(PARTICLE_SIM_MAX_STEPS, targetSteps - b.simSteps);
+        for (let s = 0; s < steps; s++) {
+          b.simSteps++;
+          if (b.settled) continue;
+
+          b.vx += -b.drag * b.vx * dt;
+          b.vy += (-b.gravity - b.drag * b.vy) * dt;
+          b.vz += -b.drag * b.vz * dt;
+
+          const pyCell = Math.floor(b.y * INV_VOXEL_SIZE);
+          const pzCell = Math.floor(b.z * INV_VOXEL_SIZE);
+          const nx = b.x + b.vx * dt;
+          const hitX = findSolidAlongAxis(b.x, nx, (cx) => isSolid(cx, pyCell, pzCell));
+          if (hitX !== null) {
+            b.x = clampBeforeVoxel(b.x, nx, hitX);
+            b.vx = -b.vx * b.bounce;
+            b.vy *= b.friction;
+            b.vz *= b.friction;
+          } else {
+            b.x = nx;
+          }
+
+          const pxCell = Math.floor(b.x * INV_VOXEL_SIZE);
+          const ny = b.y + b.vy * dt;
+          const hitY = findSolidAlongAxis(b.y, ny, (cy) => isSolid(pxCell, cy, pzCell));
+          if (hitY !== null) {
+            b.y = clampBeforeVoxel(b.y, ny, hitY);
+            if (b.settle && b.vy < 0 && Math.abs(b.vy) < 1.3) {
+              b.vx = 0;
+              b.vy = 0;
+              b.vz = 0;
+              b.settled = true;
+              continue;
+            }
+            b.vy = -b.vy * b.bounce;
+            b.vx *= b.friction;
+            b.vz *= b.friction;
+          } else {
+            b.y = ny;
+          }
+
+          const pyCellAfter = Math.floor(b.y * INV_VOXEL_SIZE);
+          const nz = b.z + b.vz * dt;
+          const hitZ = findSolidAlongAxis(b.z, nz, (cz) => isSolid(pxCell, pyCellAfter, cz));
+          if (hitZ !== null) {
+            b.z = clampBeforeVoxel(b.z, nz, hitZ);
+            b.vz = -b.vz * b.bounce;
+            b.vx *= b.friction;
+            b.vy *= b.friction;
+          } else {
+            b.z = nz;
+          }
+        }
+
+        const cell = b.cell;
+        b.instance.x = (Math.floor(b.x / cell) + 0.5) * cell;
+        b.instance.y = (Math.floor(b.y / cell) + 0.5) * cell;
+        b.instance.z = (Math.floor(b.z / cell) + 0.5) * cell;
+        this.particleLists[b.sizeIndex].push(b.instance);
+      }
+      blocks[write++] = b;
+    }
+    blocks.length = write;
   }
 
   private updateParticleLayer(

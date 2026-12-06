@@ -6,6 +6,7 @@ export * from './engine-renderer.ts';
 export * from './foreground/foreground-layer.ts';
 export * from './gi/gpu-voxel-buffer.ts';
 export * from './gi/lumen-pipeline.ts';
+export * from './gi/rigid-instanced-mesh.ts';
 export * from './gi/world-cache-grid.ts';
 export * from './gpu-pass-timer.ts';
 export * from './meshing/chunk-mesh-manager.ts';

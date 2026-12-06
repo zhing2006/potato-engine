@@ -17,6 +17,7 @@ import {
   FloatType,
   InstancedMesh,
   type InterleavedBufferAttribute,
+  type Material,
   Mesh,
   MeshBasicNodeMaterial,
   NearestFilter,
@@ -29,7 +30,12 @@ import {
   Vector3,
   type WebGPURenderer,
 } from 'three/webgpu';
-import type { SceneMesh } from './lumen-mesh-scene.ts';
+import {
+  MESH_SHADOW_MATERIAL_FACTORY_KEY,
+  MESH_SKIN_REVISION_KEY,
+  type MeshShadowMaterialFactory,
+  type SceneMesh,
+} from './lumen-mesh-scene.ts';
 import { clearOnDraw, type LumenPassContext, type LumenUniforms } from './lumen-types.ts';
 
 /**
@@ -52,8 +58,10 @@ export const MESH_SHADOW_DISTANCE_METERS = 24;
 const MESH_SHADOW_MIN_SIDE_METERS = 0.25;
 /** The camera the map is drawn from stands this far toward the Sun from the nearest caster. */
 const MESH_SHADOW_CAMERA_GAP_METERS = 1;
-/** Layer the casters are put on so the shadow camera sees them and none of the voxels. */
+/** Layer the standard casters are put on so the shadow camera sees them and none of the voxels. */
 export const MESH_SHADOW_LAYER = 30;
+/** Scratch layer used within the shadow pass for meshes that supply their own vertex-transform shadow material. */
+const MESH_CUSTOM_SHADOW_LAYER = 29;
 
 /**
  * Light the meshes leave a surface point, in 0..1, read from the shadow map with a 3x3 bilinear PCF
@@ -128,16 +136,24 @@ const _up = new Vector3();
 const _dir = new Vector3();
 const _origin = new Vector3();
 
+function customShadowFactory(mesh: Mesh): MeshShadowMaterialFactory | null {
+  if (Array.isArray(mesh.material)) return null;
+  const factory = mesh.material.userData?.[MESH_SHADOW_MATERIAL_FACTORY_KEY];
+  return typeof factory === 'function' ? (factory as MeshShadowMaterialFactory) : null;
+}
+
 /**
  * Whether the cache key below tells every change to what the mesh draws. Only meshes known to draw nothing
  * the key does not hold are let in: exactly a `Mesh` or an `InstancedMesh`, with one material that moves no
  * vertex in its shader (three hands a material's `positionNode` on to the shadow pass) and no morph targets.
- * Anything else, subclasses included, can change shape or hide parts of itself while all the key holds stays
- * the same, so with one of them among the casters the map is drawn every frame.
+ * Custom-skinned meshes that supply `MESH_SKIN_REVISION_KEY` are also covered by their revision counter.
  */
 function keyCoversMesh(mesh: Mesh): boolean {
   if (mesh.constructor !== Mesh && mesh.constructor !== InstancedMesh) return false;
   if (Array.isArray(mesh.material)) return false;
+  if (customShadowFactory(mesh)) {
+    return typeof mesh.userData?.[MESH_SKIN_REVISION_KEY] === 'number';
+  }
   if ((mesh.material as { positionNode?: unknown }).positionNode) return false;
   if ((mesh as InstancedMesh).morphTexture) return false;
   return Object.keys(mesh.geometry.morphAttributes).length === 0;
@@ -184,6 +200,12 @@ export class MeshSunShadowMap {
   private drawnValid = false;
   /** Some caster can change in ways the key does not hold (see `keyCoversMesh`): drawn every frame. */
   private redrawEveryFrame = false;
+  /** Cached shadow-depth materials created via `MESH_SHADOW_MATERIAL_FACTORY_KEY`. */
+  private readonly customShadowMaterials = new WeakMap<Material, Material>();
+  private readonly ownedCustomMaterials: Material[] = [];
+  private readonly customShadowMeshes: Mesh[] = [];
+  private readonly savedMaterials: Array<Material | Material[]> = [];
+  private hasStandardCasters = false;
 
   constructor(private readonly uniforms: LumenUniforms) {
     this.target = new RenderTarget(MESH_SHADOW_MAP_SIZE, MESH_SHADOW_MAP_SIZE, {
@@ -223,28 +245,45 @@ export class MeshSunShadowMap {
   /**
    * Fits the map around the casters among `meshes` (see `collectSceneMeshes`) and draws them, unless the map
    * already holds that drawing; with no caster, the composite skips the map. The casters are put on
-   * `MESH_SHADOW_LAYER` here.
+   * `MESH_SHADOW_LAYER` here. Returns the number of shadow draw calls submitted this frame.
    */
-  render(renderer: WebGPURenderer, scene: Scene, meshes: readonly SceneMesh[]): void {
+  render(renderer: WebGPURenderer, scene: Scene, meshes: readonly SceneMesh[]): number {
     this.uniforms.uMeshShadowEnabled.value = 0;
-    if (!this.enabled || !this.fit(meshes)) return;
+    if (!this.enabled || !this.fit(meshes)) return 0;
     this.uniforms.uMeshShadowEnabled.value = 1;
 
     const unchanged =
       this.drawnValid && !this.redrawEveryFrame && sameKey(this.drawnKey, this.nextKey);
     [this.drawnKey, this.nextKey] = [this.nextKey, this.drawnKey];
-    if (unchanged) return;
+    if (unchanged) return 0;
 
+    let drawCalls = 0;
     const prevOverride = scene.overrideMaterial;
-    scene.overrideMaterial = this.material;
     renderer.setRenderTarget(this.target);
     renderer.setMRT(null);
     renderer.setClearColor(0x000000, 0);
     const restoreClear = clearOnDraw(renderer);
-    renderer.render(scene, this.camera);
-    restoreClear();
-    scene.overrideMaterial = prevOverride;
+    try {
+      this.camera.layers.set(MESH_SHADOW_LAYER);
+      if (this.hasStandardCasters) {
+        scene.overrideMaterial = this.material;
+        const callsBefore = renderer.info.render.drawCalls;
+        renderer.render(scene, this.camera);
+        drawCalls += Math.max(0, renderer.info.render.drawCalls - callsBefore);
+      } else {
+        renderer.clear(true, true, false);
+      }
+
+      if (this.customShadowMeshes.length > 0) {
+        drawCalls += this.renderCustomShadowCasters(renderer, scene);
+      }
+    } finally {
+      this.camera.layers.set(MESH_SHADOW_LAYER);
+      scene.overrideMaterial = prevOverride;
+      restoreClear();
+    }
     this.drawnValid = true;
+    return drawCalls;
   }
 
   /** Compiles the casters' shadow pipeline; the caller restores the render target. */
@@ -255,12 +294,19 @@ export class MeshSunShadowMap {
   ): Promise<void> {
     if (!this.enabled || !this.fit(meshes)) return;
     const prevOverride = scene.overrideMaterial;
-    scene.overrideMaterial = this.material;
     renderer.setRenderTarget(this.target);
     renderer.setMRT(null);
     try {
-      await renderer.compileAsync(scene, this.camera);
+      if (this.hasStandardCasters) {
+        this.camera.layers.set(MESH_SHADOW_LAYER);
+        scene.overrideMaterial = this.material;
+        await renderer.compileAsync(scene, this.camera);
+      }
+      if (this.customShadowMeshes.length > 0) {
+        await this.compileCustomShadowCasters(renderer, scene);
+      }
     } finally {
+      this.camera.layers.set(MESH_SHADOW_LAYER);
       scene.overrideMaterial = prevOverride;
     }
   }
@@ -268,6 +314,78 @@ export class MeshSunShadowMap {
   dispose(): void {
     this.target.dispose();
     this.material.dispose();
+    for (const mat of this.ownedCustomMaterials) mat.dispose();
+    this.ownedCustomMaterials.length = 0;
+  }
+
+  private getOrCreateCustomShadowMaterial(
+    source: Material,
+    factory: MeshShadowMaterialFactory,
+  ): Material {
+    let cached = this.customShadowMaterials.get(source);
+    if (!cached) {
+      cached = factory(this.uniforms.uMeshShadowDepth as unknown as Node<'vec4'>);
+      this.customShadowMaterials.set(source, cached);
+      this.ownedCustomMaterials.push(cached);
+    }
+    return cached;
+  }
+
+  private renderCustomShadowCasters(renderer: WebGPURenderer, scene: Scene): number {
+    const meshes = this.customShadowMeshes;
+    const saved = this.savedMaterials;
+    saved.length = meshes.length;
+    const prevAutoClear = renderer.autoClear;
+    let calls = 0;
+    try {
+      for (let i = 0; i < meshes.length; i++) {
+        const mesh = meshes[i];
+        saved[i] = mesh.material;
+        const src = mesh.material as Material;
+        const factory = customShadowFactory(mesh)!;
+        mesh.material = this.getOrCreateCustomShadowMaterial(src, factory);
+        mesh.layers.enable(MESH_CUSTOM_SHADOW_LAYER);
+      }
+      scene.overrideMaterial = null;
+      renderer.autoClear = false;
+      this.camera.layers.set(MESH_CUSTOM_SHADOW_LAYER);
+      const callsBefore = renderer.info.render.drawCalls;
+      renderer.render(scene, this.camera);
+      calls = Math.max(0, renderer.info.render.drawCalls - callsBefore);
+    } finally {
+      renderer.autoClear = prevAutoClear;
+      for (let i = 0; i < meshes.length; i++) {
+        meshes[i].material = saved[i];
+        meshes[i].layers.disable(MESH_CUSTOM_SHADOW_LAYER);
+      }
+      saved.length = 0;
+    }
+    return calls;
+  }
+
+  private async compileCustomShadowCasters(renderer: WebGPURenderer, scene: Scene): Promise<void> {
+    const meshes = this.customShadowMeshes;
+    const saved = this.savedMaterials;
+    saved.length = meshes.length;
+    try {
+      for (let i = 0; i < meshes.length; i++) {
+        const mesh = meshes[i];
+        saved[i] = mesh.material;
+        const src = mesh.material as Material;
+        const factory = customShadowFactory(mesh)!;
+        mesh.material = this.getOrCreateCustomShadowMaterial(src, factory);
+        mesh.layers.enable(MESH_CUSTOM_SHADOW_LAYER);
+      }
+      scene.overrideMaterial = null;
+      this.camera.layers.set(MESH_CUSTOM_SHADOW_LAYER);
+      await renderer.compileAsync(scene, this.camera);
+    } finally {
+      for (let i = 0; i < meshes.length; i++) {
+        meshes[i].material = saved[i];
+        meshes[i].layers.disable(MESH_CUSTOM_SHADOW_LAYER);
+      }
+      saved.length = 0;
+    }
   }
 
   /**
@@ -300,11 +418,18 @@ export class MeshSunShadowMap {
     const key = this.nextKey;
     key.length = 0;
     this.redrawEveryFrame = false;
+    this.customShadowMeshes.length = 0;
+    this.hasStandardCasters = false;
     for (const { mesh, sphere } of meshes) {
       const position = mesh.geometry.getAttribute('position');
       // A geometry with no vertices yet (a batched mesh nothing was added to) draws nothing
       if (!position) continue;
-      mesh.layers.enable(MESH_SHADOW_LAYER);
+      const isCustom = customShadowFactory(mesh) !== null;
+      if (isCustom) {
+        mesh.layers.disable(MESH_SHADOW_LAYER);
+      } else {
+        mesh.layers.enable(MESH_SHADOW_LAYER);
+      }
       const { center, radius } = sphere;
       const x = center.dot(_right);
       const y = center.dot(_up);
@@ -316,6 +441,12 @@ export class MeshSunShadowMap {
       maxY = Math.max(maxY, y + radius);
       minZ = Math.min(minZ, z - radius);
       maxZ = Math.max(maxZ, z + radius);
+
+      if (isCustom) {
+        this.customShadowMeshes.push(mesh);
+      } else {
+        this.hasStandardCasters = true;
+      }
 
       const instanced = mesh as InstancedMesh;
       const geometry = mesh.geometry;
@@ -330,6 +461,10 @@ export class MeshSunShadowMap {
       if (instanced.isInstancedMesh) {
         key.push(instanced.count);
         pushAttributeKey(key, instanced.instanceMatrix);
+      }
+      if (isCustom) {
+        const rev = mesh.userData?.[MESH_SKIN_REVISION_KEY];
+        key.push(typeof rev === 'number' ? rev : -1);
       }
       if (!keyCoversMesh(mesh)) this.redrawEveryFrame = true;
     }

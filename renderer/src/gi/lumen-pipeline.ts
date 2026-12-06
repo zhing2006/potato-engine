@@ -6,13 +6,17 @@ import {
   dot,
   float,
   floor,
+  instanceIndex,
   length,
+  max,
   mrt,
   normalWorld,
   positionView,
   positionWorld,
+  screenCoordinate,
   storage,
   texture,
+  uint,
   uniform,
   uv,
   vec3,
@@ -23,6 +27,7 @@ import {
   Color,
   type ComputeNode,
   type DataArrayTexture,
+  DoubleSide,
   FloatType,
   Frustum,
   HalfFloatType,
@@ -33,6 +38,7 @@ import {
   MeshBasicNodeMaterial,
   type MRTNode,
   NearestFilter,
+  NoBlending,
   type Node,
   type PerspectiveCamera,
   type QuadMesh,
@@ -107,6 +113,7 @@ import {
 import {
   collectSceneMeshes,
   MESH_GBUFFER_MATERIAL_FLAG,
+  MESH_SHADOW_MATERIAL_FACTORY_KEY,
   type SceneMesh,
 } from './lumen-mesh-scene.ts';
 import { MeshSunShadowMap } from './lumen-mesh-shadow.ts';
@@ -217,6 +224,44 @@ export interface MeshGBufferMaterialOptions {
    * without per-object `VelocityNode` matrix updates or per-pixel matrix multiplications.
    */
   staticWorldSpace?: boolean;
+}
+
+export interface RigidSkinnedGBufferMaterialOptions {
+  /** Color texture in sRGB. Its filters are set here: nearest when magnified, mipmapped when minified. */
+  map: Texture;
+  /** Number of rigid bones per instance. */
+  bonesPerInstance: number;
+  /** Maximum instance capacity of the bone buffers. */
+  maxInstances: number;
+  /** Current-frame 3x4 affine bone matrices (`3 * vec4` per bone, row-major). */
+  currBonesAttr: StorageBufferAttribute;
+  /** Previous-frame 3x4 affine bone matrices (`3 * vec4` per bone, row-major) for exact vertex motion vectors. */
+  prevBonesAttr: StorageBufferAttribute;
+  /** Defaults to 0.6. */
+  roughness?: number;
+  /** Defaults to 0.3. */
+  metallic?: number;
+  /** How strongly the surface glows in its own color; 0 (the default) is no glow. */
+  emissiveStrength?: number;
+  /** Enables per-instance `aInstanceUvTransform` (`vec4(scaleU, scaleV, offsetU, offsetV)`). */
+  useInstanceUvTransform?: boolean;
+  /** Enables per-instance `aInstanceFade` (`float` in [0, 1]) Bayer 4x4 screen-door dither fade. */
+  useInstanceFade?: boolean;
+}
+
+function buildBayer4x4Threshold(): Node<'float'> {
+  const px = floor(screenCoordinate.x).toUint().bitAnd(uint(3));
+  const py = floor(screenCoordinate.y).toUint().bitAnd(uint(3));
+  const pxy = px.bitXor(py);
+  return pxy
+    .bitAnd(uint(1))
+    .shiftLeft(uint(3))
+    .bitOr(py.bitAnd(uint(1)).shiftLeft(uint(2)))
+    .bitOr(pxy.bitAnd(uint(2)))
+    .bitOr(py.shiftRight(uint(1)))
+    .toFloat()
+    .add(0.5)
+    .div(16.0);
 }
 
 const SHARED_CURR_VIEW_PROJ = uniform(new Matrix4());
@@ -429,6 +474,16 @@ export class LumenGiPipeline {
   private probeDebugScene: Scene | null = null;
 
   private frameCounter = 0;
+  private _lastGBufferDrawCalls = 0;
+  private _lastShadowDrawCalls = 0;
+
+  get lastGBufferDrawCalls(): number {
+    return this._lastGBufferDrawCalls;
+  }
+
+  get lastShadowDrawCalls(): number {
+    return this._lastShadowDrawCalls;
+  }
 
   constructor(
     simWorld: SimulationWorld,
@@ -1147,7 +1202,9 @@ export class LumenGiPipeline {
     renderer.setRenderTarget(this.gbuffer);
     renderer.setMRT(this.gbufferMrtNode);
     renderer.setClearColor(0x000000, 0);
+    const gbCallsBefore = renderer.info.render.drawCalls;
     renderer.render(scene, camera);
+    this._lastGBufferDrawCalls = Math.max(0, renderer.info.render.drawCalls - gbCallsBefore);
 
     // 1b. Nearest see-through surface per pixel. With no glass around, the target only needs clearing once
     // after the last pane went away.
@@ -1167,7 +1224,7 @@ export class LumenGiPipeline {
     } else {
       this.sceneMeshes.length = 0;
     }
-    this.meshShadow.render(renderer, scene, this.sceneMeshes);
+    this._lastShadowDrawCalls = this.meshShadow.render(renderer, scene, this.sceneMeshes);
 
     renderer.setMRT(prevMrt);
     renderer.setRenderTarget(prevTarget);
@@ -1893,6 +1950,113 @@ export class LumenGiPipeline {
       worldRelPos: vec4(positionWorld.xyz.sub(cameraPosition), emissiveLuma.add(1.0)),
       velocity: vec4(velNode, metallic, float(GBUFFER_SURFACE_MESH)),
     });
+    return material;
+  }
+
+  /**
+   * G-Buffer material for rigid-skinned instanced meshes (see `RigidInstancedMesh`). Each vertex selects one
+   * rigid bone index from `aBoneIndex` and transforms its bone-local position and normal by the instance's
+   * current and previous 3x4 affine bone matrices in storage buffers, producing exact per-vertex motion vectors
+   * for Lumen GI temporal reprojection and matching sun-shadow depth via `MESH_SHADOW_MATERIAL_FACTORY_KEY`.
+   */
+  static createRigidSkinnedGBufferMaterial(
+    options: RigidSkinnedGBufferMaterialOptions,
+  ): MeshBasicNodeMaterial {
+    const map = options.map;
+    map.magFilter = NearestFilter;
+    map.minFilter = LinearMipmapLinearFilter;
+    map.generateMipmaps = true;
+    map.needsUpdate = true;
+
+    const bonesPerInstance = Math.max(1, Math.floor(options.bonesPerInstance));
+    const maxInstances = Math.max(1, Math.floor(options.maxInstances));
+    const totalVec4s = maxInstances * bonesPerInstance * 3;
+    const currBones = storage(options.currBonesAttr, 'vec4', totalVec4s).toReadOnly();
+    const prevBones = storage(options.prevBonesAttr, 'vec4', totalVec4s).toReadOnly();
+
+    const boneIdx = floor(attribute('aBoneIndex', 'float').add(0.5)).toUint();
+    const baseVec4 = instanceIndex.mul(uint(bonesPerInstance)).add(boneIdx).mul(uint(3));
+    const localPos4 = vec4(attribute('position', 'vec3'), 1.0);
+    const localNorm = attribute('normal', 'vec3');
+
+    const r0 = currBones.element(baseVec4);
+    const r1 = currBones.element(baseVec4.add(uint(1)));
+    const r2 = currBones.element(baseVec4.add(uint(2)));
+    const currWorldPos = vec3(dot(r0, localPos4), dot(r1, localPos4), dot(r2, localPos4));
+    const rawNorm = vec3(dot(r0.xyz, localNorm), dot(r1.xyz, localNorm), dot(r2.xyz, localNorm));
+    const currWorldNorm = rawNorm.div(max(length(rawNorm), float(1e-6)));
+
+    const p0 = prevBones.element(baseVec4);
+    const p1 = prevBones.element(baseVec4.add(uint(1)));
+    const p2 = prevBones.element(baseVec4.add(uint(2)));
+    const prevWorldPos = vec3(dot(p0, localPos4), dot(p1, localPos4), dot(p2, localPos4));
+
+    const worldPosV = currWorldPos.toVertexStage();
+    const worldNormV = currWorldNorm.toVertexStage();
+    const currClip = SHARED_CURR_VIEW_PROJ.mul(vec4(currWorldPos, 1.0)).toVertexStage();
+    const prevClip = SHARED_PREV_VIEW_PROJ.mul(vec4(prevWorldPos, 1.0)).toVertexStage();
+    const velNode = currClip.xy.div(currClip.w).sub(prevClip.xy.div(prevClip.w));
+
+    const sampledUv = options.useInstanceUvTransform
+      ? (() => {
+          const xform = attribute('aInstanceUvTransform', 'vec4').toVertexStage();
+          return uv().mul(xform.xy).add(xform.zw);
+        })()
+      : uv();
+
+    const texel = texture(map, sampledUv);
+    const roughness = float(options.roughness ?? 0.6);
+    const metallic = float(options.metallic ?? 0.3);
+    const emissiveLuma = float(options.emissiveStrength ?? 0);
+
+    const material = new MeshBasicNodeMaterial();
+    material.userData[MESH_GBUFFER_MATERIAL_FLAG] = true;
+    material.positionNode = currWorldPos;
+    material.colorNode = vec4(texel.xyz, 1.0);
+    if (options.useInstanceFade) {
+      const fadeV = attribute('aInstanceFade', 'float').toVertexStage();
+      material.maskNode = fadeV.greaterThan(buildBayer4x4Threshold());
+    }
+    material.mrtNode = mrt({
+      albedo: vec4(texel.xyz, 1.0),
+      normal: vec4(
+        worldNormV
+          .div(max(length(worldNormV), float(1e-6)))
+          .mul(0.5)
+          .add(0.5),
+        roughness,
+      ),
+      worldRelPos: vec4(worldPosV.sub(cameraPosition), emissiveLuma.add(1.0)),
+      velocity: vec4(velNode, metallic, float(GBUFFER_SURFACE_MESH)),
+    });
+
+    material.userData[MESH_SHADOW_MATERIAL_FACTORY_KEY] = (uMeshShadowDepth: Node<'vec4'>) => {
+      const shadowMat = new MeshBasicNodeMaterial();
+      shadowMat.side = DoubleSide;
+      shadowMat.blending = NoBlending;
+      const sBones = storage(options.currBonesAttr, 'vec4', totalVec4s).toReadOnly();
+      const sBoneIdx = floor(attribute('aBoneIndex', 'float').add(0.5)).toUint();
+      const sBase = instanceIndex.mul(uint(bonesPerInstance)).add(sBoneIdx).mul(uint(3));
+      const sPos4 = vec4(attribute('position', 'vec3'), 1.0);
+      const sr0 = sBones.element(sBase);
+      const sr1 = sBones.element(sBase.add(uint(1)));
+      const sr2 = sBones.element(sBase.add(uint(2)));
+      const sWorldPos = vec3(dot(sr0, sPos4), dot(sr1, sPos4), dot(sr2, sPos4));
+      shadowMat.positionNode = sWorldPos;
+      const sWorldPosV = sWorldPos.toVertexStage();
+      shadowMat.colorNode = vec4(
+        uMeshShadowDepth.w.sub(dot(sWorldPosV, uMeshShadowDepth.xyz)),
+        0.0,
+        0.0,
+        1.0,
+      );
+      if (options.useInstanceFade) {
+        const sFadeV = attribute('aInstanceFade', 'float').toVertexStage();
+        shadowMat.maskNode = sFadeV.greaterThan(buildBayer4x4Threshold());
+      }
+      return shadowMat;
+    };
+
     return material;
   }
 

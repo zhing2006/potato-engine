@@ -59,6 +59,10 @@ export interface EngineTelemetry {
   vfxVolumes: number;
   vfxVolumesDrawn: number;
   vfxLights: number;
+  /** Draw calls submitted to the G-Buffer pass, mesh shadow map pass, and their sum. */
+  gbufferDrawCalls: number;
+  shadowDrawCalls: number;
+  drawCalls: number;
 }
 
 export type EnginePrecompileStage = 'meshing' | 'shaders' | 'warmup';
@@ -470,6 +474,9 @@ export class EngineRenderer {
       vfxVolumes: this.giPipeline.volumes.volumeCount,
       vfxVolumesDrawn: this.giPipeline.volumes.drawnCount,
       vfxLights: this.vfxLightCount,
+      gbufferDrawCalls: this.giPipeline.lastGBufferDrawCalls,
+      shadowDrawCalls: this.giPipeline.lastShadowDrawCalls,
+      drawCalls: this.giPipeline.lastGBufferDrawCalls + this.giPipeline.lastShadowDrawCalls,
     };
   }
 

@@ -1,7 +1,25 @@
-import { type Material, type Mesh, type Object3D, type Scene, Sphere } from 'three/webgpu';
+import {
+  type Material,
+  type Mesh,
+  type Node,
+  type Object3D,
+  type Scene,
+  Sphere,
+} from 'three/webgpu';
 
 /** Flag in the `userData` of the materials made by `LumenGiPipeline.createMeshGBufferMaterial`. */
 export const MESH_GBUFFER_MATERIAL_FLAG = 'lumenMeshGBuffer';
+
+/**
+ * Optional factory stored on `material.userData` for meshes with custom vertex transforms (such as rigid
+ * instanced skinning), returning a shadow-depth material bound to `uMeshShadowDepth`.
+ */
+export const MESH_SHADOW_MATERIAL_FACTORY_KEY = 'lumenMeshShadowMaterialFactory';
+
+/** Optional monotonic revision counter stored on `mesh.userData` for custom-skinned meshes. */
+export const MESH_SKIN_REVISION_KEY = 'lumenSkinRevision';
+
+export type MeshShadowMaterialFactory = (uMeshShadowDepth: Node<'vec4'>) => Material;
 
 /** A visible mesh drawn with a mesh G-Buffer material, with its world bounding sphere. */
 export interface SceneMesh {

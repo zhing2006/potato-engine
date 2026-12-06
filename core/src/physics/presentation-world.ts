@@ -103,6 +103,7 @@ interface MirrorBodyEntry {
   meshRevision: number;
   lastPos: [number, number, number];
   lastRot: [number, number, number, number];
+  pendingKinematic: boolean;
 }
 
 const MAX_STEPS_PER_UPDATE = 4;
@@ -403,6 +404,7 @@ export class PresentationPhysicsWorld {
           meshRevision: body.meshRevision,
           lastPos: [...body.position],
           lastRot: [...body.rotation],
+          pendingKinematic: false,
         };
         this.mirrors.set(body.entityId, mirror);
         this.wakeBodiesInWorldAabb(body.worldAabb);
@@ -428,17 +430,6 @@ export class PresentationPhysicsWorld {
         Math.abs(body.rotation[3] - mirror.lastRot[3]) > 1e-4;
 
       if (moved) {
-        mirror.rigidBody.setNextKinematicTranslation({
-          x: body.position[0],
-          y: body.position[1],
-          z: body.position[2],
-        });
-        mirror.rigidBody.setNextKinematicRotation({
-          x: body.rotation[0],
-          y: body.rotation[1],
-          z: body.rotation[2],
-          w: body.rotation[3],
-        });
         mirror.lastPos[0] = body.position[0];
         mirror.lastPos[1] = body.position[1];
         mirror.lastPos[2] = body.position[2];
@@ -447,6 +438,25 @@ export class PresentationPhysicsWorld {
         mirror.lastRot[2] = body.rotation[2];
         mirror.lastRot[3] = body.rotation[3];
         this.wakeBodiesInWorldAabb(body.worldAabb);
+
+        const pos = { x: body.position[0], y: body.position[1], z: body.position[2] };
+        const rot = {
+          x: body.rotation[0],
+          y: body.rotation[1],
+          z: body.rotation[2],
+          w: body.rotation[3],
+        };
+        if (this.hasAwakeBodies()) {
+          mirror.rigidBody.setNextKinematicTranslation(pos);
+          mirror.rigidBody.setNextKinematicRotation(rot);
+          mirror.pendingKinematic = true;
+        } else {
+          // No dynamic bodies will step this frame: teleport immediately so a later spawn does not
+          // inherit a large synthetic kinematic velocity leap across the idle gap.
+          mirror.rigidBody.setTranslation(pos, false);
+          mirror.rigidBody.setRotation(rot, false);
+          mirror.pendingKinematic = false;
+        }
       }
     }
 
@@ -473,17 +483,9 @@ export class PresentationPhysicsWorld {
    * Returns false and skips the solver completely when no dynamic body is awake.
    */
   step(dtSec: number): boolean {
-    if (this.disposed || this.bodies.size === 0) {
+    if (this.disposed || this.bodies.size === 0 || !this.hasAwakeBodies()) {
       this.accumulatorSec = 0;
-      if (this.staticColliders.evictDirty && this.staticColliders.size > 0) {
-        this.staticColliders.evictFar(this.staticVolume, this.physicsWorld, this.bodies.values());
-        this.staticColliders.evictDirty = false;
-      }
-      return false;
-    }
-
-    if (!this.hasAwakeBodies()) {
-      this.accumulatorSec = 0;
+      this.flushPendingMirrors();
       if (this.staticColliders.evictDirty && this.staticColliders.size > 0) {
         this.staticColliders.evictFar(this.staticVolume, this.physicsWorld, this.bodies.values());
         this.staticColliders.evictDirty = false;
@@ -508,6 +510,7 @@ export class PresentationPhysicsWorld {
   /** Advances exactly one 60Hz physics step if at least one dynamic body is awake. */
   stepFixed(): boolean {
     if (this.disposed || this.bodies.size === 0 || !this.hasAwakeBodies()) {
+      this.flushPendingMirrors();
       return false;
     }
 
@@ -520,6 +523,9 @@ export class PresentationPhysicsWorld {
     );
 
     this.physicsWorld.step();
+    for (const mirror of this.mirrors.values()) {
+      mirror.pendingKinematic = false;
+    }
     this.refreshBodyAabbs();
     this.stepCount++;
 
@@ -528,6 +534,26 @@ export class PresentationPhysicsWorld {
       this.staticColliders.evictDirty = false;
     }
     return true;
+  }
+
+  private flushPendingMirrors(): void {
+    for (const mirror of this.mirrors.values()) {
+      if (!mirror.pendingKinematic) continue;
+      mirror.rigidBody.setTranslation(
+        { x: mirror.lastPos[0], y: mirror.lastPos[1], z: mirror.lastPos[2] },
+        false,
+      );
+      mirror.rigidBody.setRotation(
+        {
+          x: mirror.lastRot[0],
+          y: mirror.lastRot[1],
+          z: mirror.lastRot[2],
+          w: mirror.lastRot[3],
+        },
+        false,
+      );
+      mirror.pendingKinematic = false;
+    }
   }
 
   dispose(): void {

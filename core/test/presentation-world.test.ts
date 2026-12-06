@@ -183,4 +183,47 @@ describe('ignoreDestructible carving and PresentationPhysicsWorld', () => {
       sim.dispose();
     }
   });
+
+  it('teleports kinematic mirrors while idle so a later spawn in the cleared path is not launched', () => {
+    const vol = new VoxelVolume({ sizeX: 32, sizeY: 32, sizeZ: 32 });
+    const reg = new MaterialRegistry(true);
+    fillBox(vol, 0, 0, 0, 31, 1, 31, 1);
+
+    const sim = new SimulationWorld({ staticVolume: vol, materials: reg });
+    const pres = new PresentationPhysicsWorld({ staticVolume: vol });
+    try {
+      // Spawn a falling wall slab high above the floor while PresentationPhysicsWorld is idle (0 bodies)
+      const slabVol = new VoxelVolume({ sizeX: 8, sizeY: 4, sizeZ: 8 });
+      fillBox(slabVol, 0, 0, 0, 7, 3, 7, 1);
+      const dyn = sim.spawnDynamicVolume(slabVol, [1.2, 2.2, 1.2]);
+      expect(dyn).not.toBeNull();
+
+      for (let i = 0; i < 60; i++) {
+        sim.stepFixed();
+        pres.syncDynamicVoxelBodies(sim.getDynamicBodies());
+        expect(pres.step(1 / 60)).toBe(false);
+      }
+      expect(pres.mirrorBodyCount).toBe(1);
+
+      // Now spawn a presentation body in the upper space the wall vacated (y=2.2m)
+      const spawned = pres.createBody({
+        position: [1.6, 2.2, 1.6],
+        halfExtents: [0.12, 0.12, 0.12],
+        mass: 5,
+      });
+      expect(pres.stepFixed()).toBe(true);
+
+      const pos: [number, number, number] = [0, 0, 0];
+      const rot: [number, number, number, number] = [0, 0, 0, 1];
+      expect(pres.getBodyTransform(spawned, pos, rot)).toBe(true);
+      // Should only experience gentle gravity (~0.003m drop in 1 step), never a kinematic sweep launch
+      expect(Math.abs(pos[0] - 1.6)).toBeLessThan(0.05);
+      expect(Math.abs(pos[2] - 1.6)).toBeLessThan(0.05);
+      expect(pos[1]).toBeGreaterThan(2.0);
+      expect(pos[1]).toBeLessThan(2.25);
+    } finally {
+      pres.dispose();
+      sim.dispose();
+    }
+  });
 });

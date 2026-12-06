@@ -15,7 +15,7 @@ export interface RigidInstancedMeshOptions {
   /**
    * Merged geometry containing `position`, `normal`, `uv`, and a per-vertex float attribute `aBoneIndex`
    * selecting which rigid bone `[0 .. bonesPerInstance - 1]` transforms each vertex.
-   * Ownership of a shallow clone stays internal; the caller may still dispose or reuse the input geometry.
+   * An internal cloned copy is owned by the batch; the caller may still dispose or reuse the input geometry.
    */
   geometry: BufferGeometry;
   /** Number of rigid bones per instance (1 for rigid unjointed attachments or props). */

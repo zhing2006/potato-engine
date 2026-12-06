@@ -200,9 +200,11 @@ export class MeshSunShadowMap {
   private drawnValid = false;
   /** Some caster can change in ways the key does not hold (see `keyCoversMesh`): drawn every frame. */
   private redrawEveryFrame = false;
-  /** Cached shadow-depth materials created via `MESH_SHADOW_MATERIAL_FACTORY_KEY`. */
-  private readonly customShadowMaterials = new WeakMap<Material, Material>();
-  private readonly ownedCustomMaterials: Material[] = [];
+  /** Cached shadow-depth materials created via `MESH_SHADOW_MATERIAL_FACTORY_KEY`, auto-disposed with source. */
+  private readonly customShadowMaterials = new Map<
+    Material,
+    { shadow: Material; cleanup: () => void }
+  >();
   private readonly customShadowMeshes: Mesh[] = [];
   private readonly savedMaterials: Array<Material | Material[]> = [];
   private hasStandardCasters = false;
@@ -314,21 +316,33 @@ export class MeshSunShadowMap {
   dispose(): void {
     this.target.dispose();
     this.material.dispose();
-    for (const mat of this.ownedCustomMaterials) mat.dispose();
-    this.ownedCustomMaterials.length = 0;
+    for (const entry of [...this.customShadowMaterials.values()]) {
+      entry.cleanup();
+      entry.shadow.dispose();
+    }
+    this.customShadowMaterials.clear();
   }
 
   private getOrCreateCustomShadowMaterial(
     source: Material,
     factory: MeshShadowMaterialFactory,
   ): Material {
-    let cached = this.customShadowMaterials.get(source);
-    if (!cached) {
-      cached = factory(this.uniforms.uMeshShadowDepth as unknown as Node<'vec4'>);
-      this.customShadowMaterials.set(source, cached);
-      this.ownedCustomMaterials.push(cached);
-    }
-    return cached;
+    const cached = this.customShadowMaterials.get(source);
+    if (cached) return cached.shadow;
+    const shadow = factory(this.uniforms.uMeshShadowDepth as unknown as Node<'vec4'>);
+    const onSourceDispose = (): void => {
+      const entry = this.customShadowMaterials.get(source);
+      if (!entry) return;
+      this.customShadowMaterials.delete(source);
+      entry.cleanup();
+      entry.shadow.dispose();
+    };
+    source.addEventListener('dispose', onSourceDispose);
+    const cleanup = (): void => {
+      source.removeEventListener('dispose', onSourceDispose);
+    };
+    this.customShadowMaterials.set(source, { shadow, cleanup });
+    return shadow;
   }
 
   private renderCustomShadowCasters(renderer: WebGPURenderer, scene: Scene): number {

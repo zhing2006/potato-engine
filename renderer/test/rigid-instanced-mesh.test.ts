@@ -38,12 +38,37 @@ describe('RigidInstancedMesh and VfxSystem solid block bursts', () => {
       expect(batch.mesh.boundingSphere?.center.x).toBeCloseTo(2);
       expect(batch.mesh.boundingSphere?.radius).toBeCloseTo(Math.hypot(2, 3, 4));
 
+      // Verify exact row-major 3x4 packing of m1 (RotY(90 deg) + translate(1, 2, 3)) in slot 1, bone 1:
+      // Row 0: [0, 0, 1, 1], Row 1: [0, 1, 0, 2], Row 2: [-1, 0, 0, 3]
+      const buffers = batch as unknown as { currBones: Float32Array; prevBones: Float32Array };
+      const m1Off = (1 * 2 + 1) * 12;
+      const expectedM1 = [0, 0, 1, 1, 0, 1, 0, 2, -1, 0, 0, 3];
+      for (let i = 0; i < 12; i++) {
+        expect(buffers.currBones[m1Off + i]).toBeCloseTo(expectedM1[i]!, 5);
+        expect(buffers.prevBones[m1Off + i]).toBeCloseTo(expectedM1[i]!, 5);
+      }
+
       const rev1 = batch.mesh.userData[MESH_SKIN_REVISION_KEY] as number;
       batch.beginFrame();
+      // Move slot 1, bone 1 to a new translation while keeping previous frame snapped to m1
+      const m1Next = new Matrix4().makeTranslation(7, 8, 9);
+      batch.setBoneMatrix(1, 1, m1Next, false);
       batch.hideBone(0, 0);
       batch.commit();
       const rev2 = batch.mesh.userData[MESH_SKIN_REVISION_KEY] as number;
       expect(rev2).toBeGreaterThan(rev1);
+
+      // Previous frame must retain m1 while current frame reflects m1Next; hidden bone 0/0 is zeroed in curr
+      expect(buffers.prevBones[m1Off + 3]).toBeCloseTo(1, 5);
+      expect(buffers.prevBones[m1Off + 7]).toBeCloseTo(2, 5);
+      expect(buffers.prevBones[m1Off + 11]).toBeCloseTo(3, 5);
+      expect(buffers.currBones[m1Off + 3]).toBeCloseTo(7, 5);
+      expect(buffers.currBones[m1Off + 7]).toBeCloseTo(8, 5);
+      expect(buffers.currBones[m1Off + 11]).toBeCloseTo(9, 5);
+      expect(buffers.currBones[0]).toBe(0);
+      expect(buffers.currBones[5]).toBe(0);
+      expect(buffers.currBones[10]).toBe(0);
+      expect(buffers.prevBones[3]).toBeCloseTo(3, 5);
 
       // Unchanged frame does not bump skin revision
       batch.commit();

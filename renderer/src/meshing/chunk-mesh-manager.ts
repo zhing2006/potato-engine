@@ -56,6 +56,21 @@ interface DynamicBodyRecord {
   deferredChunks: Set<number>;
 }
 
+interface StaticRegionRecord {
+  readonly chunkIndices: Set<number>;
+  mesh: Mesh | null;
+}
+
+/** Static opaque chunks are merged into 4x4x4 super-chunk regions to cut G-Buffer draw calls by ~20x. */
+const STATIC_REGION_SHIFT = 2;
+
+function encodeRegionKey(cx: number, cy: number, cz: number): number {
+  const rx = cx >> STATIC_REGION_SHIFT;
+  const ry = cy >> STATIC_REGION_SHIFT;
+  const rz = cz >> STATIC_REGION_SHIFT;
+  return (ry << 20) | (rz << 10) | rx;
+}
+
 export class ChunkMeshManager {
   readonly rootGroup = new Group();
   readonly staticGroup = new Group();
@@ -80,7 +95,13 @@ export class ChunkMeshManager {
   private nextJobId = 1;
   private rrWorkerIdx = 0;
 
-  private readonly staticChunkMeshes = new Map<number, Mesh>();
+  private readonly staticChunkSurfaces = new Map<
+    number,
+    { regionKey: number; surface: ChunkSurfaceBuffers }
+  >();
+  private readonly staticRegions = new Map<number, StaticRegionRecord>();
+  private readonly dirtyStaticRegions = new Set<number>();
+  private deferRegionFlush = false;
   private readonly staticChunkGlassMeshes = new Map<number, Mesh>();
   private readonly staticChunkRevision = new Map<number, number>();
 
@@ -194,35 +215,37 @@ export class ChunkMeshManager {
   /** Consumes dirty static chunks from `volume` and dispatches Greedy Meshing jobs to Worker pool. */
   syncStaticVolume(volume: VoxelVolume): void {
     const dirty = volume.consumeDirtyChunks();
-    if (dirty.length === 0) return;
+    if (dirty.length > 0) {
+      for (const cIdx of dirty) {
+        const rev = (this.staticChunkRevision.get(cIdx) ?? 0) + 1;
+        this.staticChunkRevision.set(cIdx, rev);
 
-    for (const cIdx of dirty) {
-      const rev = (this.staticChunkRevision.get(cIdx) ?? 0) + 1;
-      this.staticChunkRevision.set(cIdx, rev);
+        const [cx, cy, cz] = volume.decodeChunkIndex(cIdx);
+        const padded = extractPaddedChunkVoxels(volume, cx, cy, cz);
+        if (!padded) {
+          this.removeStaticChunkMesh(cIdx);
+          continue;
+        }
 
-      const [cx, cy, cz] = volume.decodeChunkIndex(cIdx);
-      const padded = extractPaddedChunkVoxels(volume, cx, cy, cz);
-      if (!padded) {
-        this.removeStaticChunkMesh(cIdx);
-        continue;
+        const cs = volume.chunkSize;
+        const regionKey = encodeRegionKey(cx, cy, cz);
+        void this.runMeshJob({
+          paddedVoxels: padded,
+          chunkSize: cs,
+          originVoxelX: cx * cs,
+          originVoxelY: cy * cs,
+          originVoxelZ: cz * cs,
+          uvOriginVoxelX: volume.uvOriginVoxel[0],
+          uvOriginVoxelY: volume.uvOriginVoxel[1],
+          uvOriginVoxelZ: volume.uvOriginVoxel[2],
+          enableVertexAO: this.enableVertexAO,
+        }).then((buffers) => {
+          if (this.staticChunkRevision.get(cIdx) !== rev) return;
+          this.installStaticChunkMesh(cIdx, regionKey, buffers);
+        });
       }
-
-      const cs = volume.chunkSize;
-      void this.runMeshJob({
-        paddedVoxels: padded,
-        chunkSize: cs,
-        originVoxelX: cx * cs,
-        originVoxelY: cy * cs,
-        originVoxelZ: cz * cs,
-        uvOriginVoxelX: volume.uvOriginVoxel[0],
-        uvOriginVoxelY: volume.uvOriginVoxel[1],
-        uvOriginVoxelZ: volume.uvOriginVoxel[2],
-        enableVertexAO: this.enableVertexAO,
-      }).then((buffers) => {
-        if (this.staticChunkRevision.get(cIdx) !== rev) return;
-        this.installStaticChunkMesh(cIdx, buffers);
-      });
     }
+    this.flushStaticRegions();
   }
 
   /**
@@ -236,10 +259,12 @@ export class ChunkMeshManager {
     const dirty = volume.consumeDirtyChunks();
     const total = dirty.length;
     if (total === 0) {
+      this.flushStaticRegions();
       onProgress?.(1, 1);
       return;
     }
 
+    this.deferRegionFlush = true;
     let completed = 0;
     const reportProgress = () => {
       completed++;
@@ -250,43 +275,49 @@ export class ChunkMeshManager {
     const cs = volume.chunkSize;
     const yieldEvery = 24;
 
-    for (let i = 0; i < total; i++) {
-      const cIdx = dirty[i];
-      const rev = (this.staticChunkRevision.get(cIdx) ?? 0) + 1;
-      this.staticChunkRevision.set(cIdx, rev);
+    try {
+      for (let i = 0; i < total; i++) {
+        const cIdx = dirty[i];
+        const rev = (this.staticChunkRevision.get(cIdx) ?? 0) + 1;
+        this.staticChunkRevision.set(cIdx, rev);
 
-      const [cx, cy, cz] = volume.decodeChunkIndex(cIdx);
-      const padded = extractPaddedChunkVoxels(volume, cx, cy, cz);
-      if (!padded) {
-        this.removeStaticChunkMesh(cIdx);
-        reportProgress();
-      } else {
-        jobs.push(
-          this.runMeshJob({
-            paddedVoxels: padded,
-            chunkSize: cs,
-            originVoxelX: cx * cs,
-            originVoxelY: cy * cs,
-            originVoxelZ: cz * cs,
-            uvOriginVoxelX: volume.uvOriginVoxel[0],
-            uvOriginVoxelY: volume.uvOriginVoxel[1],
-            uvOriginVoxelZ: volume.uvOriginVoxel[2],
-            enableVertexAO: this.enableVertexAO,
-          }).then((buffers) => {
-            if (this.staticChunkRevision.get(cIdx) === rev) {
-              this.installStaticChunkMesh(cIdx, buffers);
-            }
-            reportProgress();
-          }),
-        );
+        const [cx, cy, cz] = volume.decodeChunkIndex(cIdx);
+        const padded = extractPaddedChunkVoxels(volume, cx, cy, cz);
+        if (!padded) {
+          this.removeStaticChunkMesh(cIdx);
+          reportProgress();
+        } else {
+          const regionKey = encodeRegionKey(cx, cy, cz);
+          jobs.push(
+            this.runMeshJob({
+              paddedVoxels: padded,
+              chunkSize: cs,
+              originVoxelX: cx * cs,
+              originVoxelY: cy * cs,
+              originVoxelZ: cz * cs,
+              uvOriginVoxelX: volume.uvOriginVoxel[0],
+              uvOriginVoxelY: volume.uvOriginVoxel[1],
+              uvOriginVoxelZ: volume.uvOriginVoxel[2],
+              enableVertexAO: this.enableVertexAO,
+            }).then((buffers) => {
+              if (this.staticChunkRevision.get(cIdx) === rev) {
+                this.installStaticChunkMesh(cIdx, regionKey, buffers);
+              }
+              reportProgress();
+            }),
+          );
+        }
+
+        if ((i + 1) % yieldEvery === 0) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        }
       }
 
-      if ((i + 1) % yieldEvery === 0) {
-        await new Promise<void>((resolve) => setTimeout(resolve, 0));
-      }
+      await Promise.all(jobs);
+    } finally {
+      this.deferRegionFlush = false;
+      this.flushStaticRegions();
     }
-
-    await Promise.all(jobs);
   }
 
   /** Syncs meshes and interpolated transforms for all active `DynamicVoxelBody` instances. */
@@ -363,13 +394,23 @@ export class ChunkMeshManager {
   }
 
   clearStaticMeshes(): void {
-    const chunkIndices = new Set([
-      ...this.staticChunkMeshes.keys(),
-      ...this.staticChunkGlassMeshes.keys(),
-    ]);
-    for (const cIdx of chunkIndices) {
-      this.removeStaticChunkMesh(cIdx);
+    this.staticChunkSurfaces.clear();
+    this.dirtyStaticRegions.clear();
+    for (const region of this.staticRegions.values()) {
+      if (region.mesh) {
+        this.staticGroup.remove(region.mesh);
+        region.mesh.geometry.dispose();
+        region.mesh = null;
+      }
     }
+    this.staticRegions.clear();
+    for (const mesh of this.staticChunkGlassMeshes.values()) {
+      this.transmissiveRoot.remove(mesh);
+      mesh.geometry.dispose();
+    }
+    this.staticChunkGlassMeshes.clear();
+    this.chunkQuadCounts.clear();
+    this.totalStaticQuads = 0;
   }
 
   dispose(): void {
@@ -564,8 +605,8 @@ export class ChunkMeshManager {
     return geom;
   }
 
-  /** Replaces a chunk's opaque and see-through meshes with freshly meshed surfaces (either may be empty). */
-  private installStaticChunkMesh(cIdx: number, buffers: ChunkMeshBuffers): void {
+  /** Replaces a chunk's opaque and see-through surfaces (either may be empty). */
+  private installStaticChunkMesh(cIdx: number, regionKey: number, buffers: ChunkMeshBuffers): void {
     const glassQuads = buffers.transmissive?.quadCount ?? 0;
     const quads = buffers.quadCount + glassQuads;
     const prevQuads = this.chunkQuadCounts.get(cIdx) ?? 0;
@@ -573,18 +614,8 @@ export class ChunkMeshManager {
     if (quads > 0) this.chunkQuadCounts.set(cIdx, quads);
     else this.chunkQuadCounts.delete(cIdx);
 
-    this.replaceStaticMesh(
-      this.staticChunkMeshes,
-      this.staticGroup,
-      cIdx,
-      buffers.quadCount > 0 ? buffers : null,
-      (surface) => {
-        const mesh = new Mesh(this.buildBufferGeometry(surface), this.staticMaterial);
-        mesh.frustumCulled = true;
-        mesh.matrixAutoUpdate = false;
-        return mesh;
-      },
-    );
+    this.setStaticChunkOpaqueSurface(cIdx, regionKey, buffers.quadCount > 0 ? buffers : null);
+
     this.replaceStaticMesh(
       this.staticChunkGlassMeshes,
       this.transmissiveRoot,
@@ -596,6 +627,139 @@ export class ChunkMeshManager {
         return mesh;
       },
     );
+
+    if (!this.deferRegionFlush && this.workers.length === 0) {
+      this.flushStaticRegions();
+    }
+  }
+
+  private setStaticChunkOpaqueSurface(
+    cIdx: number,
+    regionKey: number,
+    surface: ChunkSurfaceBuffers | null,
+  ): void {
+    const prev = this.staticChunkSurfaces.get(cIdx);
+    if (prev && prev.regionKey !== regionKey) {
+      const oldRegion = this.staticRegions.get(prev.regionKey);
+      if (oldRegion) {
+        oldRegion.chunkIndices.delete(cIdx);
+        this.dirtyStaticRegions.add(prev.regionKey);
+      }
+    }
+    if (!surface) {
+      if (prev) {
+        this.staticChunkSurfaces.delete(cIdx);
+        const region = this.staticRegions.get(prev.regionKey);
+        if (region) {
+          region.chunkIndices.delete(cIdx);
+          this.dirtyStaticRegions.add(prev.regionKey);
+        }
+      }
+      return;
+    }
+
+    let region = this.staticRegions.get(regionKey);
+    if (!region) {
+      region = { chunkIndices: new Set(), mesh: null };
+      this.staticRegions.set(regionKey, region);
+    }
+    region.chunkIndices.add(cIdx);
+    this.staticChunkSurfaces.set(cIdx, { regionKey, surface });
+    this.dirtyStaticRegions.add(regionKey);
+  }
+
+  private flushStaticRegions(): void {
+    if (this.dirtyStaticRegions.size === 0) return;
+    for (const regionKey of this.dirtyStaticRegions) {
+      this.rebuildStaticRegion(regionKey);
+    }
+    this.dirtyStaticRegions.clear();
+  }
+
+  private rebuildStaticRegion(regionKey: number): void {
+    const region = this.staticRegions.get(regionKey);
+    if (!region) return;
+
+    if (region.chunkIndices.size === 0) {
+      if (region.mesh) {
+        this.staticGroup.remove(region.mesh);
+        region.mesh.geometry.dispose();
+        region.mesh = null;
+      }
+      this.staticRegions.delete(regionKey);
+      return;
+    }
+
+    let totalVerts = 0;
+    let totalIndices = 0;
+    let singleSurface: ChunkSurfaceBuffers | null = null;
+    let count = 0;
+    for (const cIdx of region.chunkIndices) {
+      const entry = this.staticChunkSurfaces.get(cIdx);
+      if (!entry) continue;
+      singleSurface = entry.surface;
+      count++;
+      totalVerts += entry.surface.positions.length / 3;
+      totalIndices += entry.surface.indices.length;
+    }
+
+    if (totalVerts === 0 || totalIndices === 0) {
+      if (region.mesh) {
+        this.staticGroup.remove(region.mesh);
+        region.mesh.geometry.dispose();
+        region.mesh = null;
+      }
+      return;
+    }
+
+    let geom: BufferGeometry;
+    if (count === 1 && singleSurface) {
+      geom = this.buildBufferGeometry(singleSurface);
+    } else {
+      const positions = new Float32Array(totalVerts * 3);
+      const normals = new Float32Array(totalVerts * 3);
+      const uvs = new Float32Array(totalVerts * 2);
+      const materialData = new Float32Array(totalVerts * 3);
+      const indices = new Uint32Array(totalIndices);
+
+      let vOff = 0;
+      let iOff = 0;
+      for (const cIdx of region.chunkIndices) {
+        const entry = this.staticChunkSurfaces.get(cIdx);
+        if (!entry) continue;
+        const s = entry.surface;
+        const vCount = s.positions.length / 3;
+        positions.set(s.positions, vOff * 3);
+        normals.set(s.normals, vOff * 3);
+        uvs.set(s.uvs, vOff * 2);
+        materialData.set(s.materialData, vOff * 3);
+        const srcIdx = s.indices;
+        for (let i = 0; i < srcIdx.length; i++) {
+          indices[iOff + i] = srcIdx[i] + vOff;
+        }
+        vOff += vCount;
+        iOff += srcIdx.length;
+      }
+
+      geom = new BufferGeometry();
+      geom.setAttribute('position', new BufferAttribute(positions, 3));
+      geom.setAttribute('normal', new BufferAttribute(normals, 3));
+      geom.setAttribute('uv', new BufferAttribute(uvs, 2));
+      geom.setAttribute('aMaterialData', new BufferAttribute(materialData, 3));
+      geom.setIndex(new BufferAttribute(indices, 1));
+      geom.computeBoundingSphere();
+    }
+
+    if (region.mesh) {
+      region.mesh.geometry.dispose();
+      region.mesh.geometry = geom;
+    } else {
+      const mesh = new Mesh(geom, this.staticMaterial);
+      mesh.frustumCulled = true;
+      mesh.matrixAutoUpdate = false;
+      this.staticGroup.add(mesh);
+      region.mesh = mesh;
+    }
   }
 
   private replaceStaticMesh(
@@ -629,7 +793,10 @@ export class ChunkMeshManager {
     this.totalStaticQuads -= prevQuads;
     this.chunkQuadCounts.delete(cIdx);
 
-    this.replaceStaticMesh(this.staticChunkMeshes, this.staticGroup, cIdx, null, () => new Mesh());
+    const prevOpaque = this.staticChunkSurfaces.get(cIdx);
+    if (prevOpaque) {
+      this.setStaticChunkOpaqueSurface(cIdx, prevOpaque.regionKey, null);
+    }
     this.replaceStaticMesh(
       this.staticChunkGlassMeshes,
       this.transmissiveRoot,
